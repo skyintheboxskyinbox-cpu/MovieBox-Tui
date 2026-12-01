@@ -1,0 +1,1090 @@
+#!/usr/bin/env python3
+# Series batch driver for the MovieBox watch system.
+# Drives the MovieBox-TUI app in the tmux session named moviebox, one episode
+# at a time, and verifies every download from disk truth (files landing).
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+BASE = os.path.expanduser("~/moviebox-watch")
+DL = os.path.expanduser("~/Downloads/MovieBox-TUI")
+MEDIA = os.path.join(BASE, "media")
+CACHE = os.path.expanduser("~/.cache/moviebox-tui")
+STATE_FILE = os.path.join(BASE, "batch-state.json")
+LOG_FILE = os.path.join(BASE, "batch.log")
+TMUX_SESSION = "moviebox"
+MIN_FREE_GB = 2.0
+DEFAULT_EST_BYTES = 350 * 1024 * 1024
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S") + " " + str(msg)
+    print(line, flush=True)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(line + chr(10))
+    except Exception: 
+        pass
+
+
+def save_state(st):
+    st["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(st, fh)
+    os.replace(tmp, STATE_FILE)
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {"state": "idle"}
+
+
+def disk_free_gb():
+    usage = shutil.disk_usage(os.path.expanduser("~"))
+    return usage.free / float(1024 * 1024 * 1024)
+
+
+def parse_ep(name):
+    u = name.upper()
+    i = 0
+    while i < len(u):
+        if u[i] == "S":
+            j = i + 1
+            digits = ""
+            while j < len(u) and u[j].isdigit() and len(digits) < 2:
+                digits = digits + u[j]
+                j = j + 1
+            if digits and j < len(u) and u[j] == "E":
+                k = j + 1
+                epd = ""
+                while k < len(u) and u[k].isdigit() and len(epd) < 2:
+                    epd = epd + u[k]
+                    k = k + 1
+                if epd:
+                    return (int(digits), int(epd))
+        i = i + 1
+    return None
+
+
+def is_episode_file(name):
+    low = name.lower()
+    if ".part" in low:
+        return False
+    if ".f0." in low or ".f1." in low or ".f2." in low or ".f3." in low:
+        return False
+    if not (low.endswith(".mp4") or low.endswith(".mkv") or low.endswith(".webm") or low.endswith(".m4v")):
+        return False
+    if low.endswith(".m4a"):
+        return False
+    return parse_ep(name) is not None
+
+
+def series_dir(title):
+    base = os.path.join(DL, "Series")
+    try:
+        for entry in os.listdir(base):
+            if entry.lower() == title.lower():
+                return os.path.join(base, entry)
+    except Exception:
+        pass
+    try:
+        for entry in os.listdir(base):
+            if entry.lower().startswith(title.lower()[:12]):
+                return os.path.join(base, entry)
+    except Exception:
+        pass
+    return os.path.join(base, title)
+
+
+def known_episodes(title, season):
+    found = {} 
+    sdir = os.path.join(series_dir(title), "Season " + str(season))
+    for folder in [sdir, MEDIA]:
+        try:
+            for name in os.listdir(folder):
+                if not is_episode_file(name):
+                    continue
+                parsed = parse_ep(name)
+                if parsed and parsed[0] == season and title.lower() in name.lower():
+                    old = found.get(parsed[1], 0)
+                    found[parsed[1]] = max(old, os.path.getsize(os.path.join(folder, name)))
+        except Exception:
+            pass
+    return found
+
+
+def avg_episode_bytes(title, season):
+    known = known_episodes(title, season)
+    if not known:
+        return None
+    return int(sum(known.values()) / float(len(known)))
+
+
+def stream_url_from_cache(season, ep):
+    pattern = os.path.join(CACHE, "*", "streams", "*_" + str(season) + "_" + str(ep) + ".cache")
+    stop = " " + chr(34) + chr(39) + "<>"
+    files = sorted(glob.glob(pattern), key=lambda p: os.path.getmtime(p), reverse=True)
+    for path in files:
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read().decode("latin-1", errors="ignore")
+            start = data.find("https://")
+            while start >= 0:
+                end = start
+                while end < len(data) and data[end] not in stop:
+                    end = end + 1
+                url = data[start:end]
+                if ".mp4" in url:
+                    cut = url.find(".mp4") + 4
+                    return url[:cut]
+                start = data.find("https://", end)
+        except Exception:
+            continue
+    return None
+
+
+def keepalive_pulse():
+    try:
+        req = urllib.request.Request("http://localhost:8000/api/downloads")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            resp.read(64)
+        log("keepalive: curled /api/downloads")
+        return True
+    except Exception as exc:
+        log("keepalive failed: " + str(exc))
+        return False
+
+
+def tmux_run(args):
+    return subprocess.run(["tmux"] + args, capture_output=True, text=True, timeout=30)
+
+
+def send_keys(*keys):
+    return tmux_run(["send-keys", "-t", TMUX_SESSION] + list(keys))
+
+
+def send_text(text):
+    return tmux_run(["send-keys", "-t", TMUX_SESSION, "-l", text])
+
+
+def capture():
+    try:
+        result = tmux_run(["capture-pane", "-t", TMUX_SESSION, "-p"])
+        return result.stdout
+    except Exception:
+        return ""
+
+
+def wait_text(needle, timeout=20):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if needle in capture():
+            return True
+        time.sleep(2)
+    return False
+
+
+def ensure_session():
+    result = tmux_run(["ls"])
+    if result.returncode == 0 and TMUX_SESSION in result.stdout:
+        log("tmux session moviebox already running")
+        return True
+    log("starting tmux session moviebox")
+    tmux_run(["new-session", "-d", "-s", TMUX_SESSION, "bash", os.path.join(BASE, "run-moviebox.sh")])
+    time.sleep(4)
+    result = tmux_run(["ls"])
+    ok = result.returncode == 0 and TMUX_SESSION in result.stdout
+    log("tmux session started: " + str(ok))
+    return ok
+
+
+def go_home():
+    for attempt in range(4):
+        text = capture()
+        if "Search movies" in text and "Item 1 of" not in text:
+            return True
+        send_keys("Escape")
+        time.sleep(1.5)
+    return "Search movies" in capture()
+
+
+def set_provider_dramachi():
+    for attempt in range(6):
+        text = capture()
+        if "[Dramachi" in text:
+            log("search provider is Dramachi")
+            return True
+        send_keys("C-p")
+        time.sleep(1.5)
+    log("WARNING: could not confirm Dramachi search provider, continuing with current provider")
+    return False
+
+
+def clear_search_box():
+    send_keys(*(["BSpace"] * 60))
+    time.sleep(1)
+
+
+def search_title(title):
+    for attempt in range(2):
+        go_home()
+        set_provider_dramachi()
+        clear_search_box()
+        send_text(title)
+        time.sleep(2)
+        send_keys("Enter")
+        if wait_text("Item 1 of", 30):
+            text = capture()
+            if title[:12].lower() in text.lower():
+                for open_try in range(3):
+                    time.sleep(4)
+                    send_keys("Enter")
+                    if wait_text("Seasons (", 8):
+                        log("opened details for " + title)
+                        return True
+                    if "Item 1 of" not in capture():
+                        log("left results screen without opening details")
+                        break
+                log("details did not open for " + title)
+            else:
+                log("first search result does not look like " + title)
+        else:
+            log("search for " + title + " returned no results (attempt " + str(attempt + 1) + ")")
+    return False
+
+
+def goto_episodes():
+    for attempt in range(4):
+        text = capture()
+        info = pane_indicator(text)
+        if info is not None:
+            label = info[1]
+            if label.startswith("E") and label[1:].isdigit():
+                log("Episodes pane focused (" + label + ")")
+                return True
+        send_keys("Tab")
+        time.sleep(1.5)
+    cur = release_episode(capture())
+    send_keys("Down")
+    time.sleep(1.5)
+    nxt = release_episode(capture())
+    if cur is not None and nxt is not None and nxt != cur:
+        send_keys("Up")
+        time.sleep(1)
+        log("Episodes pane confirmed by Down probe (" + str(cur) + " -> " + str(nxt) + ")")
+        return True
+    log("could not reach the Episodes pane")
+    return False
+
+def current_episode(capture_text, season):
+    info = pane_indicator(capture_text)
+    if info is not None:
+        label = info[1]
+        if label.startswith("E") and label[1:].isdigit():
+            return int(label[1:])
+    ep = release_episode(capture_text, season)
+    if ep is not None:
+        return ep
+    return None
+
+def stream_size_mb(capture_text):
+    for line in capture_text.splitlines():
+        if "MB" in line and ("360p" in line or "480p" in line or "720p" in line or "1080p" in line):
+            before = line.split("MB", 1)[0].replace(",", "")
+            token = ""
+            for ch in reversed(before):
+                if ch.isdigit() or ch == ".":
+                    token = ch + token
+                elif token:
+                    break
+            try:
+                return float(token)
+            except Exception:
+                continue
+    return None
+
+
+def select_episode(ep, season):
+    for attempt in range(3):
+        text = capture()
+        current = current_episode(text, season)
+        if current == ep:
+            return True
+        if current is None:
+            current = 1
+        if ep > current:
+            send_keys(*(["Down"] * (ep - current)))
+        else:
+            send_keys(*(["Up"] * (current - ep)))
+        time.sleep(3)
+    text = capture()
+    return current_episode(text, season) == ep
+
+
+def wait_streams(ep, timeout=25):
+    return wait_text("S01E" + ("%03d" % ep), timeout) or "Streams:" in capture()
+
+
+def handle_subtitle_popup():
+    text = capture()
+    low = text.lower()
+    if "subtitle" not in low:
+        return False
+    log("subtitle popup seen, choosing No subtitles")
+    lines = text.split(chr(10))
+    want = None
+    for ln in lines:
+        clean = ln.strip()
+        if clean.startswith(">") or clean.startswith(chr(8744)):
+            clean = clean[1:].strip()
+        if clean == "None" or clean == "No subtitles" or clean == "Off" or clean == "No subtitle":
+            want = clean
+            break
+    if want is None:
+        for ln in lines:
+            clean = ln.strip()
+            if clean.startswith(">") or clean.startswith(chr(8744)):
+                clean = clean[1:].strip()
+            if "none" in clean.lower() or "no subtitle" in clean.lower():
+                want = clean
+                break
+    if want is None:
+        log("subtitle popup has no None option - leaving it to avoid downloading subtitles")
+        return False
+    if select_named_row(text, want):
+        send_keys("Enter")
+        time.sleep(1)
+        return True
+    log("subtitle popup: could not move to " + want + " - pressing Enter on the current row")
+    send_keys("Enter")
+    time.sleep(1)
+    return True
+
+def episode_file(title, season, ep):
+    sdir = os.path.join(series_dir(title), "Season " + str(season))
+    for folder in [sdir, MEDIA]:
+        try:
+            for name in os.listdir(folder):
+                if not is_episode_file(name):
+                    continue
+                parsed = parse_ep(name)
+                if parsed and parsed[0] == season and parsed[1] == ep and title.lower() in name.lower():
+                    return os.path.join(folder, name)
+        except Exception:
+            continue
+    return None
+
+
+def episode_part(title, season, ep):
+    sdir = os.path.join(series_dir(title), "Season " + str(season))
+    parts = []
+    for folder in [sdir, MEDIA]:
+        try:
+            for name in os.listdir(folder):
+                if ".part" in name.lower():
+                    parsed = parse_ep(name)
+                    if parsed and parsed[0] == season and parsed[1] == ep:
+                        parts.append(os.path.join(folder, name))
+        except Exception:
+            continue
+    return parts
+
+
+def wait_for_episode(title, season, ep, timeout=300, state=None):
+    deadline = time.time() + timeout
+    last_size = -1
+    last_change = time.time()
+    first_seen = None
+    while time.time() < deadline:
+        if load_state().get("stop_requested"):
+            kill_downloader(title, season, ep)
+            return ("stopped", "stop requested")
+        path = episode_file(title, season, ep)
+        parts = episode_part(title, season, ep)
+        if path and not parts:
+            size = os.path.getsize(path)
+            if first_seen is None:
+                first_seen = time.time()
+            if size == last_size and time.time() - first_seen >= 10:
+                return ("done", path)
+            last_size = size
+        if parts:
+            try:
+                size = os.path.getsize(parts[0])
+            except Exception:
+                size = -1
+            if size != last_size and size >= 0:
+                last_size = size
+                last_change = time.time()
+            if time.time() - last_change > 150:
+                return ("stall", ".part size unchanged for 150s")
+        elif not path and time.time() - last_change > 120 and first_seen is None:
+            return ("no_file", "no .part and no file appeared")
+        time.sleep(1)
+    return ("timeout", "no finished file within timeout")
+
+def disk_guard_ok(title, season, est_bytes, label):
+    free = disk_free_gb()
+    est_gb = float(est_bytes) / float(1024 * 1024 * 1024)
+    projected = free - est_gb
+    ok = projected >= MIN_FREE_GB
+    log("DISK GUARD [" + label + "]: free=" + ("%.2f" % free) + " GB est=" + ("%.3f" % est_gb) + " GB projected=" + ("%.2f" % projected) + " GB threshold=" + ("%.2f" % MIN_FREE_GB) + " GB -> " + ("OK" if ok else "STOP"))
+    return ok
+
+
+def fallback_ytdlp(title, season, ep):
+    url = stream_url_from_cache(season, ep)
+    if not url:
+        log("FALLBACK unavailable for Episode " + str(ep) + ": no stream URL in cache")
+        return False
+    sdir = os.path.join(series_dir(title), "Season " + str(season))
+    os.makedirs(sdir, exist_ok=True)
+    out = os.path.join(sdir, title + " - S" + ("%02d" % season) + "E" + ("%02d" % ep) + ".mp4")
+    log("FALLBACK yt-dlp for Episode " + str(ep) + ": fetching the app stream URL to " + out)
+    try:
+        result = subprocess.run(["yt-dlp", "-o", out, "-f", "best", "--retries", "5", "--socket-timeout", "30", url], capture_output=True, text=True, timeout=900)
+        log("FALLBACK yt-dlp exit " + str(result.returncode) + ": " + result.stdout[-200:] + result.stderr[-200:])
+    except Exception as exc:
+        log("FALLBACK yt-dlp failed: " + str(exc))
+        return False
+    if os.path.exists(out) and os.path.getsize(out) > 1024 * 1024:
+        log("FALLBACK landed Episode " + str(ep) + " (" + str(os.path.getsize(out)) + " bytes)")
+        return True
+    return False
+
+
+def wait_for_media(title, season, ep, timeout=150):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if load_state().get("stop_requested"):
+            return False
+        path = episode_file(title, season, ep)
+        if path and path.startswith(MEDIA):
+            log("Episode " + str(ep) + " is in media: " + path)
+            return True
+        time.sleep(1)
+    log("Episode " + str(ep) + " not seen in media after " + str(timeout) + "s (sync/pack may still be working)")
+    return False
+
+def stop_requested():
+    return load_state().get("stop_requested", False)
+
+
+def run_batch(title, season, count, language="hindi"):
+    all_mode = str(count).lower() == "all"
+    want = 500 if all_mode else int(count)
+    known = known_episodes(title, season)
+    state = {"state": "running", "title": title, "season": season, "count": ("all" if all_mode else want), "language": language, "targets": [], "current": None, "done": [], "failed": [], "skipped": sorted(list(known.keys())), "skipped_lang": [], "message": "Starting", "started_at": time.strftime("%Y-%m-%d %H:%M:%S"), "stop_requested": False}
+    save_state(state)
+    log("BATCH START " + title + " Season " + str(season) + " count=" + str(count) + " already have: " + str(sorted(list(known.keys()))) + " language=" + language)
+    targets = []
+    ep = 1
+    while len(targets) < want and ep <= 600:
+        if ep not in known:
+            targets.append(ep)
+        ep = ep + 1
+    if not all_mode:
+        state["targets"] = targets
+    save_state(state)
+    avg = avg_episode_bytes(title, season)
+    est0 = avg if avg else DEFAULT_EST_BYTES
+    if not disk_guard_ok(title, season, est0, "start"):
+        state["state"] = "idle"
+        state["message"] = "Disk guard stopped the batch before starting: not enough free space for the next episode."
+        save_state(state)
+        log("BATCH STOPPED by disk guard before starting")
+        return
+    if not ensure_session():
+        state["state"] = "idle"
+        state["message"] = "Could not start the MovieBox app tmux session."
+        save_state(state)
+        return
+    if not search_title(title):
+        state["state"] = "idle"
+        state["message"] = "Could not open the series in the app: search failed for " + title
+        save_state(state)
+        return
+    if not goto_episodes():
+        state["state"] = "idle"
+        state["message"] = "Could not reach the Episodes pane in the app."
+        save_state(state)
+        return
+    lang_result = apply_language(language, title, season)
+    if lang_result == "unavailable":
+        state["state"] = "idle"
+        state["current"] = None
+        state["skipped_lang"] = list(targets)
+        state["message"] = "Chosen language not available for this title - skipped " + str(len(targets)) + " episode(s)."
+        save_state(state)
+        log("BATCH END chosen language not available - skipped")
+        return
+    keepalive_pulse()
+    last_alive = time.time()
+    consecutive_failures = 0
+    work = list(targets)
+    index = 0
+    while True:
+        if all_mode:
+            if index >= len(work):
+                current_known = known_episodes(title, season)
+                nxt = 1
+                while nxt in current_known or nxt in state["done"]:
+                    nxt = nxt + 1
+                if nxt > 600:
+                    break
+                work.append(nxt)
+            ep = work[index]
+        else:
+            if index >= len(work):
+                break
+            ep = work[index]
+        index = index + 1
+        if stop_requested():
+            break
+        if ep in known_episodes(title, season):
+            if ep not in state["skipped"]:
+                state["skipped"].append(ep)
+            log("Episode " + str(ep) + " already on disk - skipped")
+            save_state(state)
+            continue
+        state["current"] = ep
+        save_state(state)
+        if not goto_episodes():
+            log("Episode " + str(ep) + ": could not reach the Episodes pane")
+            state["failed"].append(ep)
+            consecutive_failures = consecutive_failures + 1
+            save_state(state)
+            if all_mode and consecutive_failures >= 2:
+                break
+            continue
+        log("Episode " + str(ep) + ": selecting in the app")
+        if not select_episode(ep, season):
+            log("Episode " + str(ep) + ": could not select it in the app")
+            state["failed"].append(ep)
+            consecutive_failures = consecutive_failures + 1
+            save_state(state)
+            if all_mode and consecutive_failures >= 2:
+                break
+            continue
+        wait_streams(ep)
+        text = capture()
+        size_mb = stream_size_mb(text)
+        if size_mb:
+            est = int(size_mb * 1024 * 1024)
+            log("Episode " + str(ep) + ": app lists stream size " + str(size_mb) + " MB")
+        else:
+            est = avg if avg else DEFAULT_EST_BYTES
+            log("Episode " + str(ep) + ": no stream size visible, using estimate " + str(est) + " bytes")
+        if not disk_guard_ok(title, season, est, "episode " + str(ep)):
+            state["state"] = "idle"
+            state["message"] = "Disk guard stopped the batch before Episode " + str(ep) + ": would leave less than 2 GB free."
+            save_state(state)
+            log("BATCH STOPPED by disk guard before Episode " + str(ep))
+            return
+        lang_skip = check_language(ep, season, language, title) == "unavailable"
+        if lang_skip:
+            log("Episode " + str(ep) + ": chosen language not available - skipped")
+        chosen = None
+        if not lang_skip:
+            chosen = choose_best_stream(ep, season, language)
+            if chosen == "NO_LANG":
+                lang_skip = True
+                log("Episode " + str(ep) + ": no chosen-language stream offered - skipped")
+            elif chosen:
+                log("Episode " + str(ep) + ": best stream is " + chosen[2])
+        done_ep = False
+        for attempt in ([] if lang_skip else [1, 2]):
+            if stop_requested():
+                break
+            log("Episode " + str(ep) + ": app download attempt " + str(attempt))
+            send_keys("d")
+            time.sleep(3)
+            lang_status = handle_language_popup(language)
+            if lang_status == "unavailable":
+                lang_skip = True
+                log("Episode " + str(ep) + ": chosen language not available - skipped")
+                break
+            handle_subtitle_popup()
+            status, detail = wait_for_episode(title, season, ep, timeout=300, state=state)
+            log("Episode " + str(ep) + ": app attempt " + str(attempt) + " -> " + status + " " + str(detail))
+            if status == "done":
+                done_ep = True
+                break
+            if status == "stopped":
+                break
+        if not done_ep and not stop_requested() and not lang_skip:
+            log("Episode " + str(ep) + ": app downloads failed twice, trying the logged yt-dlp fallback")
+            if fallback_ytdlp(title, season, ep):
+                status, detail = wait_for_episode(title, season, ep, timeout=60, state=state)
+                done_ep = status == "done"
+                if not done_ep and episode_file(title, season, ep):
+                    done_ep = True
+        if stop_requested():
+            break
+        if lang_skip:
+            state["skipped_lang"].append(ep)
+            state["current"] = None
+            save_state(state)
+            continue
+        if done_ep:
+            state["done"].append(ep)
+            consecutive_failures = 0
+            log("Episode " + str(ep) + ": DONE")
+            wait_for_media(title, season, ep)
+        else:
+            state["failed"].append(ep)
+            consecutive_failures = consecutive_failures + 1
+            log("Episode " + str(ep) + ": FAILED")
+        state["current"] = None
+        save_state(state)
+        if time.time() - last_alive > 280:
+            keepalive_pulse()
+            last_alive = time.time()
+        if all_mode and consecutive_failures >= 2:
+            log("two consecutive failures in all mode - assuming end of season")
+            break
+    keepalive_pulse()
+    state["state"] = "idle"
+    state["current"] = None
+    if stop_requested():
+        state["message"] = "Stopped by user after " + str(len(state["done"])) + " done, " + str(len(state["failed"])) + " failed."
+    elif state["failed"]:
+        state["message"] = "Finished with failures: " + str(len(state["done"])) + " done, " + str(len(state["failed"])) + " failed (" + str(state["failed"]) + ")."
+    else:
+        _sk=state.get("skipped_lang") or [];_ln=("English"+chr(32)+"dub") if state.get("language","hindi")=="english" else "Hindi";_sp=chr(32);_em=chr(8212);_who=("Episode"+_sp+str(_sk[0])) if len(_sk)==1 else ("Episodes"+_sp+(chr(44)+_sp).join(str(x) for x in _sk));_sr=(_who+_sp+"skipped"+_sp+_em+_sp+_ln+_sp+"is"+_sp+"not"+_sp+"available"+_sp+"for"+_sp+"this"+_sp+"title.") if _sk else "";_fin="Finished:"+_sp+str(len(state["done"]))+_sp+"episode(s)"+_sp+"downloaded.";state["message"]=(_fin+_sp+_sr) if state["done"] and _sr else (_fin if state["done"] else (_sr if _sr else _fin))
+    save_state(state)
+    log("BATCH END " + state["message"])
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: batch.py run <title> <season> <count|all> | batch.py stop")
+        return
+    if sys.argv[1] == "stop":
+        st = load_state()
+        st["stop_requested"] = True
+        save_state(st)
+        log("stop requested")
+        return
+    if sys.argv[1] == "run":
+        title = sys.argv[2]
+        season = int(sys.argv[3])
+        count = sys.argv[4] if len(sys.argv) > 4 else "5"
+        language = sys.argv[5] if len(sys.argv) > 5 else "hindi"
+        run_batch(title, season, count, language)
+        return
+    if sys.argv[1] == "known":
+        print(known_episodes(sys.argv[2], int(sys.argv[3])))
+        return
+
+LANG_NAMES = ["Hindi", "English", "Japanese", "Original", "Tamil", "Telugu", "Malayalam", "Kannada", "Bengali", "Marathi", "Punjabi", "Gujarati", "Spanish", "Portuguese", "French", "German", "Korean", "Chinese", "Russian", "Arabic", "English dub"]
+
+
+def flat(text):
+    return text.replace(chr(10), " ")
+
+
+def episodes_pane_on(text):
+    info = pane_indicator(text)
+    if info is None:
+        return False
+    label = info[1]
+    return label.startswith("E") and label[1:].isdigit()
+
+def streams_pane_on(text):
+    info = pane_indicator(text)
+    if info is None:
+        return False
+    return info[1].startswith("Streams")
+
+def breadcrumb_episode(text):
+    for line in text.split(chr(10)):
+        if chr(8250) not in line:
+            continue
+        for part in line.split(chr(8250)):
+            t = part.strip()
+            if t.startswith("E") and t[1:].isdigit():
+                return int(t[1:])
+    return None
+
+def parse_streams(text):
+    out = []
+    for line in text.split(chr(10)):
+        clean = line.strip()
+        clean = clean.replace(chr(9474), " ").replace(chr(9475), " ")
+        if clean.startswith(">") or clean.startswith(chr(8744)):
+            clean = clean[1:].strip()
+        parts = clean.split()
+        if len(parts) < 2:
+            continue
+        first = parts[0]
+        res = 0
+        if first.endswith("p") and first[:-1].isdigit():
+            res = int(first[:-1])
+        elif first == "4K" or first == "2160p":
+            res = 2160
+        else:
+            continue
+        size = 0.0
+        unit = ""
+        num = ""
+        second = parts[1]
+        if second.endswith("MB") or second.endswith("GB") or second.endswith("KB"):
+            num = second[:-2]
+            unit = second[-2:]
+        elif len(parts) > 2 and (parts[2] == "MB" or parts[2] == "GB" or parts[2] == "KB"):
+            num = second
+            unit = parts[2]
+        else:
+            continue
+        try:
+            size = float(num)
+        except Exception:
+            continue
+        if unit == "GB":
+            size = size * 1024.0
+        elif unit == "KB":
+            size = size / 1024.0
+        label = first + " " + second
+        if unit and not second.endswith(unit):
+            label = first + " " + second + " " + unit
+        if second.endswith(unit):
+            release = " ".join(parts[2:])
+        else:
+            release = " ".join(parts[3:])
+        out.append((res, size, label, release))
+    return out
+
+def language_rows(text):
+    rows = []
+    for line in text.split(chr(10)):
+        clean = line.strip()
+        if clean.startswith(">") or clean.startswith(chr(8744)):
+            clean = clean[1:].strip()
+        if clean.startswith("*") or clean.startswith("-"):
+            clean = clean[1:].strip()
+        for name in LANG_NAMES:
+            if clean == name or clean.startswith(name + " ") or clean.startswith(name + "("):
+                rows.append(name)
+                break
+    return rows
+
+def choose_best_stream(ep, season, language="hindi"):
+    text = capture()
+    streams = parse_streams(text)
+    if not streams:
+        log("Episode " + str(ep) + ": no stream rows visible - using the episode default")
+        return None
+    best = streams[0]
+    for s in streams:
+        if s[0] > best[0] or (s[0] == best[0] and s[1] > best[1]):
+            best = s
+    labels = []
+    for s in streams:
+        labels.append(s[2])
+    log("Episode " + str(ep) + ": streams offered: " + ", ".join(labels) + " - best is " + best[2])
+    want = "Hindi" if language == "hindi" else "English"
+    matching = []
+    for s in streams:
+        rel = s[3] if len(s) > 3 else ""
+        if want.lower() in rel.lower():
+            matching.append(s)
+    if matching:
+        streams = matching
+        best = streams[0]
+        for s in streams:
+            if s[0] > best[0] or (s[0] == best[0] and s[1] > best[1]):
+                best = s
+        log("Episode " + str(ep) + ": " + want + " streams: " + ", ".join([s[2] for s in streams]) + " - best is " + best[2])
+    else:
+        audio_offers = []
+        for ln in text.split(chr(10)):
+            if "Audio:" in ln:
+                for name in LANG_NAMES:
+                    if name in ln and name not in audio_offers:
+                        audio_offers.append(name)
+        if want not in audio_offers and not (want == "English" and "English dub" in audio_offers):
+            log("Episode " + str(ep) + ": no " + want + " stream offered - chosen language not available")
+            return "NO_LANG"
+        log("Episode " + str(ep) + ": " + want + " offered by the app audio choice - best stream is " + best[2])
+    if len(streams) == 1:
+        log("Episode " + str(ep) + ": only one stream offered - using it")
+        return best
+    for attempt in range(6):
+        if streams_pane_on(capture()):
+            break
+        send_keys("Tab")
+        time.sleep(1.5)
+    if not streams_pane_on(capture()):
+        log("Episode " + str(ep) + ": could not reach the Streams pane - using the episode default")
+        goto_episodes()
+        return None
+    rows = parse_streams(capture())
+    best_idx = None
+    for i, row in enumerate(rows):
+        if row[2] == best[2] and (len(row) < 4 or len(best) < 4 or row[3] == best[3]):
+            best_idx = i
+            break
+    if best_idx is None:
+        log("Episode " + str(ep) + ": best stream row vanished - using the episode default")
+        goto_episodes()
+        return None
+    send_keys(*(["Up"] * 12))
+    time.sleep(1)
+    if best_idx > 0:
+        send_keys(*(["Down"] * best_idx))
+        time.sleep(1)
+    text2 = capture()
+    marked = []
+    for ln in text2.split(chr(10)):
+        st = ln.strip()
+        if st.startswith(">") or st.startswith(chr(8744)):
+            marked.append(st)
+    ok = False
+    for ln in marked:
+        if best[2].split(" ")[0] in ln:
+            ok = True
+    if ok:
+        log("Episode " + str(ep) + ": selected best stream " + best[2])
+        return best
+    log("Episode " + str(ep) + ": could not confirm the best stream row - using the episode default")
+    goto_episodes()
+    return None
+
+def kill_downloader(title, season, ep):
+    tags = []
+    tags.append("S" + ("%02d" % season) + "E" + ("%02d" % ep))
+    tags.append("S" + ("%02d" % season) + "E" + ("%03d" % ep))
+    tags.append("S" + str(season) + "E" + str(ep))
+    killed = False
+    try:
+        out = subprocess.run(["pgrep", "-af", "yt-dlp"], capture_output=True, text=True, timeout=10)
+        lines = (out.stdout or "").split(chr(10))
+    except Exception:
+        return False
+    for line in lines:
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        cmd = parts[1]
+        hit = False
+        for tag in tags:
+            if tag in cmd:
+                hit = True
+        if not hit:
+            continue
+        try:
+            pid = int(parts[0])
+        except Exception:
+            continue
+        try:
+            subprocess.run(["pkill", "-TERM", "-P", str(pid)], capture_output=True, timeout=5)
+        except Exception:
+            pass
+        try:
+            os.kill(pid, 15)
+        except Exception:
+            pass
+        log("stop: terminating downloader pid " + str(pid) + " for Episode " + str(ep))
+        killed = True
+    if killed:
+        time.sleep(1)
+        try:
+            out2 = subprocess.run(["pgrep", "-af", "yt-dlp"], capture_output=True, text=True, timeout=10)
+            lines2 = (out2.stdout or "").split(chr(10))
+        except Exception:
+            lines2 = []
+        for line in lines2:
+            parts = line.split(None, 1)
+            if len(parts) < 2:
+                continue
+            cmd = parts[1]
+            hit = False
+            for tag in tags:
+                if tag in cmd:
+                    hit = True
+            if not hit:
+                continue
+            try:
+                os.kill(int(parts[0]), 9)
+            except Exception:
+                pass
+    return killed
+
+def select_named_row(text, target):
+    lines = text.split(chr(10))
+    sel = None
+    tgt = None
+    for i, ln in enumerate(lines):
+        clean = ln.strip()
+        marked = clean.startswith(">") or clean.startswith(chr(8744))
+        if marked:
+            clean = clean[1:].strip()
+        if marked:
+            sel = i
+        if clean == target or clean.startswith(target + " ") or clean.startswith(target + "("):
+            tgt = i
+    if tgt is None:
+        return False
+    if sel is None:
+        send_keys(*(["Up"] * 8))
+        time.sleep(1)
+        sel = 0
+    moves = tgt - sel
+    if moves > 0:
+        send_keys(*(["Down"] * moves))
+    elif moves < 0:
+        send_keys(*(["Up"] * (-moves)))
+    time.sleep(1)
+    return True
+
+
+def apply_language(language, title, season):
+    want = "Hindi" if language == "hindi" else "English"
+    for attempt in range(5):
+        text = capture()
+        rows = language_rows(text)
+        if len(rows) >= 2:
+            if want in rows or (want == "English" and "English dub" in rows):
+                if want == "English" and "English" not in rows and "English dub" in rows:
+                    want = "English dub"
+                if select_named_row(text, want):
+                    send_keys("Enter")
+                    time.sleep(1)
+                    after = capture()
+                    verified = False
+                    for ln in after.split(chr(10)):
+                        if "Audio:" in ln and want in ln:
+                            verified = True
+                    if verified:
+                        log("language set to " + want + " for " + title)
+                    else:
+                        log("language chosen (" + want + ") for " + title + " (not verified on screen)")
+                    return "ok"
+                return "unknown"
+            log("chosen language " + want + " not offered for " + title + "; offered: " + ", ".join(rows))
+            return "unavailable"
+        if attempt < 4:
+            send_keys("Tab")
+            time.sleep(1.5)
+    log("no language choice offered for " + title + " (single track or no Languages pane)")
+    return "none"
+
+
+def handle_language_popup(language):
+    text = capture()
+    low = text.lower()
+    if "subtitle" in low:
+        return "none"
+    if "download episode" in flat(text):
+        return "none"
+    if "language" not in low and "audio" not in low:
+        return "none"
+    rows = language_rows(text)
+    if not rows:
+        return "none"
+    want = "Hindi" if language == "hindi" else "English"
+    if want not in rows:
+        if want == "English" and "English dub" in rows:
+            want = "English dub"
+        else:
+            log("language popup: chosen language " + want + " not offered; offered: " + ", ".join(rows))
+            send_keys("Escape")
+            time.sleep(1)
+            return "unavailable"
+    if select_named_row(text, want):
+        send_keys("Enter")
+        time.sleep(1)
+        return "ok"
+    return "unknown"
+
+
+DOT = chr(183)
+
+
+def pane_indicator(text):
+    for line in text.split(chr(10)):
+        s = line.strip()
+        if "/" not in s:
+            continue
+        t = s.replace(DOT, " ").replace(chr(8226), " ").replace(chr(8250), " ")
+        parts = t.split()
+        if not parts:
+            continue
+        last = parts[-1]
+        if "/" not in last:
+            continue
+        a, b = last.split("/", 1)
+        if not a.isdigit() or not b.isdigit():
+            continue
+        label = " ".join(parts[:-1])
+        return (int(a), label)
+    return None
+
+
+def release_episode(text, season):
+    tag = "S" + ("%02d" % season) + "E"
+    lines = text.split(chr(10))
+    start = None
+    for i, ln in enumerate(lines):
+        if "Streams (" in ln:
+            start = i
+            break
+    if start is None:
+        return None
+    for ln in lines[start + 1:]:
+        if tag in ln:
+            j = ln.find(tag) + len(tag)
+            num = ""
+            while j < len(ln) and ln[j].isdigit():
+                num = num + ln[j]
+                j = j + 1
+            if num:
+                return int(num)
+    return None
+
+
+def check_language(ep, season, language, title):
+    want = "Hindi" if language == "hindi" else "English"
+    text = capture()
+    offered = []
+    lines = text.split(chr(10))
+    for ln in lines:
+        if "Audio:" in ln:
+            for name in LANG_NAMES:
+                if name in ln and name not in offered:
+                    offered.append(name)
+    start = None
+    for i, ln in enumerate(lines):
+        if "Streams (" in ln:
+            start = i
+            break
+    if start is not None:
+        for ln in lines[start + 1:]:
+            low = ln.lower()
+            for name in LANG_NAMES:
+                if name.lower() in low and name not in offered:
+                    offered.append(name)
+    if want in offered or (want == "English" and "English dub" in offered):
+        log("Episode " + str(ep) + ": language " + want + " offered (" + ", ".join(offered) + ")")
+        return "ok"
+    if offered:
+        log("Episode " + str(ep) + ": chosen language " + want + " not offered; offered: " + ", ".join(offered))
+        return "unavailable"
+    log("Episode " + str(ep) + ": language of the offered release is not labelled - cannot verify " + want + " - not downloading")
+    return "unavailable"
+
+if __name__ == "__main__":
+    main()
+
+
+

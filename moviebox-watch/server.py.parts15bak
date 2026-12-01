@@ -1,0 +1,442 @@
+import http.server, os, json, re, urllib.request, urllib.parse, mimetypes, time, shutil, threading, subprocess
+ROOT=os.path.dirname(os.path.abspath(__file__)); MEDIA=os.path.join(ROOT,'media'); os.makedirs(MEDIA,exist_ok=True)
+CACHEF=os.path.join(ROOT,'meta_cache.json')
+try: CACHE=json.load(open(CACHEF))
+except Exception: CACHE={}
+def save_cache():
+  try: json.dump(CACHE,open(CACHEF,'w'))
+  except Exception: pass
+def fetch(url):
+  req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0'})
+  with urllib.request.urlopen(req,timeout=12) as r: return json.loads(r.read().decode('utf-8','ignore'))
+def strip_html(s): return re.sub('<[^>]+>','',s or '').strip()
+def clean_title(fn):
+  name=os.path.splitext(fn)[0]; year=None
+  m=re.search(r'(19|20)\d{2}',name)
+  if m: year=m.group(0)
+  name=re.sub(r'[._\-]+',' ',name); name=re.sub(r'\b(19|20)\d{2}\b','',name)
+  name=re.sub(r'\b(480p|720p|1080p|2160p|4k|bluray|brrip|webrip|web|hdrip|x264|x265|hevc|aac|dts|proper|repack|extended|uncut|hindi|english|dubbed|subbed|esub|yify|yts|rarbg|galaxyrg|ettv|evo|pahe|psa)\b','',name,flags=re.I)
+  return re.sub(r'\s+',' ',name).strip(), year
+def norm_tv(items):
+  out=[]
+  for it in items or []:
+    sh=it.get('show',it) if isinstance(it,dict) else {}
+    img=sh.get('image') or {}
+    out.append({'title':sh.get('name'),'year':(sh.get('premiered') or '')[:4] or None,'rating':(sh.get('rating') or {}).get('average'),'poster':img.get('medium') or img.get('original'),'backdrop':img.get('original') or img.get('medium'),'overview':strip_html(sh.get('summary')),'genres':sh.get('genres') or [],'kind':'TV / Drama','source':'TVmaze'})
+  return [x for x in out if x['title'] and x['poster']]
+def norm_jikan(s):
+  out=[]
+  for it in (s or {}).get('data',[]):
+    img=((it.get('images') or {}).get('jpg') or {})
+    yr=it.get('year')
+    if not yr:
+      try: yr=it['aired']['prop']['from']['year']
+      except Exception: yr=None
+    pic=img.get('large_image_url') or img.get('image_url')
+    out.append({'title':it.get('title_english') or it.get('title'),'year':yr,'rating':it.get('score'),'poster':pic,'backdrop':pic,'overview':it.get('synopsis'),'genres':[g.get('name') for g in it.get('genres',[]) if g.get('name')],'kind':'Anime','source':'Jikan'})
+  return [x for x in out if x['title'] and x['poster']]
+def norm_itunes(s):
+  out=[]
+  for it in (s or {}).get('results',[]):
+    art=(it.get('artworkUrl100') or '').replace('100x100bb','600x600bb')
+    g=[]
+    if it.get('primaryGenreName'): g=[it['primaryGenreName']]
+    elif it.get('genres'): g=list(it['genres'])
+    out.append({'title':it.get('trackName'),'year':(it.get('releaseDate') or '')[:4] or None,'rating':None,'poster':art,'backdrop':art,'overview':it.get('longDescription') or it.get('shortDescription'),'genres':g,'kind':'Movie','source':'iTunes'})
+  return [x for x in out if x['title'] and x['poster']]
+def search_all(q):
+  res=[]
+  try: res+=norm_tv(fetch('https://api.tvmaze.com/search/shows?q='+urllib.parse.quote(q)))
+  except Exception: pass
+  try: res+=norm_itunes(fetch('https://itunes.apple.com/search?media=movie&limit=10&term='+urllib.parse.quote(q)))
+  except Exception: pass
+  try: res+=norm_jikan(fetch('https://api.jikan.moe/v4/anime?limit=10&q='+urllib.parse.quote(q)))
+  except Exception: pass
+  return res
+def media_files(): return [f for f in sorted(os.listdir(MEDIA)) if not f.startswith('.')]
+
+VIDEO_EXTS=('.mp4','.mkv','.webm','.m4v')
+DOWNLOAD_DIRS=[os.path.expanduser('~/Downloads'),os.path.expanduser('~/downloads'),'/workspaces/MovieBox-Tui/Downloads',os.path.expanduser('~/MovieBox'),os.path.expanduser('~/movies'),os.path.expanduser('~/Downloads/MovieBox-TUI')]
+_META_PENDING=set()
+_META_DONE=set()
+def folder_title_hint(path, base):
+  try:
+    rel=os.path.relpath(os.path.dirname(path), base)
+  except Exception:
+    return None
+  if rel=='.' or rel.startswith('..'):
+    return None
+  parts=rel.split(os.sep)
+  if len(parts)<2:
+    return None
+  leaf=parts[-1]
+  if leaf.lower() in ('movies','tv','shows','anime','downloads'):
+    return None
+  return leaf
+def _meta_cached(fn, hint=None):
+  if fn in CACHE and CACHE[fn].get("poster"):
+    return CACHE[fn]
+  if fn in _META_PENDING or fn in _META_DONE:
+    return CACHE.get(fn)
+  _META_PENDING.add(fn)
+  def _bg():
+    try:
+      meta_for_file(fn, hint, force=True)
+    except Exception:
+      pass
+    finally:
+      _META_PENDING.discard(fn)
+      _META_DONE.add(fn)
+  threading.Thread(target=_bg, daemon=True).start()
+  return CACHE.get(fn)
+def _clean_entry(fn, path, base, state):
+  hint=folder_title_hint(path, base) if path and base else None
+  m=_meta_cached(fn, hint) or {}
+  ftitle, fyear = clean_title(hint) if hint else (None, None)
+  return {'name':fn, 'bytes':os.path.getsize(path), 'state':state, 'mtime':int(os.path.getmtime(path)), 'title':m.get('title') or ftitle or clean_title(fn)[0], 'year':m.get('year') or fyear, 'rating':m.get('rating'), 'poster':m.get('poster')}
+def downloads_list():
+  media_set=set(media_files()); seen=set(media_set); out=[]
+  for f in media_files():
+    out.append(_clean_entry(f, os.path.join(MEDIA,f), MEDIA, 'ready'))
+  for d in DOWNLOAD_DIRS:
+    if not os.path.isdir(d): continue
+    for root,dirs,files in os.walk(d):
+      depth=root[len(d):].count(os.sep)
+      if depth>4:
+        dirs[:]=[]; continue
+      for fn in sorted(files):
+        if not fn.lower().endswith(VIDEO_EXTS): continue
+        if fn in seen or fn.startswith('.'): continue
+        p=os.path.join(root,fn)
+        if os.path.isfile(p): out.append(_clean_entry(fn, p, d, 'downloading')); seen.add(fn)
+  out.sort(key=lambda e:(0 if e['state']=='downloading' else 1, -e['mtime']))
+  return out
+def films_bytes():
+  total=0
+  seen=set()
+  for d in [MEDIA]+DOWNLOAD_DIRS:
+    if not os.path.isdir(d):
+      continue
+    for root,dirs_,files in os.walk(d):
+      rel=os.path.relpath(root,d)
+      depth=0 if rel=='.' else len(rel.split(os.sep))
+      if depth>4:
+        continue
+      for f in files:
+        if f.lower().endswith(('.mp4','.mkv','.webm','.m4v')) and f not in seen:
+          seen.add(f)
+          try:
+            total+=os.path.getsize(os.path.join(root,f))
+          except OSError:
+            pass
+  return total
+def disk_info():
+  fb=films_bytes()
+  d=shutil.disk_usage(os.path.expanduser('~'))
+  return {'films_bytes':fb,'films_gb':round(fb/1073741824,1),'free_gb':round(d.free/1073741824,1),'total_gb':round(d.total/1073741824,1),'used_gb':round(d.used/1073741824,1)}
+def _safe_name(name):
+  if not name or not isinstance(name,str): return None
+  if '/' in name or chr(92) in name or '..' in name or name.startswith('.'): return None
+  if name!=os.path.basename(name): return None
+  return name
+def delete_file(name):
+  name=_safe_name(name)
+  if not name: return {'ok':False,'error':'bad name'}
+  removed=False
+  p=os.path.join(MEDIA,name)
+  if os.path.isfile(p):
+    os.remove(p); removed=True
+  for d in DOWNLOAD_DIRS:
+    if not os.path.isdir(d): continue
+    for root,dirs,files in os.walk(d):
+      depth=root[len(d):].count(os.sep)
+      if depth>4:
+        dirs[:]=[]; continue
+      if name in files:
+        os.remove(os.path.join(root,name)); removed=True
+  if name in CACHE:
+    del CACHE[name]; save_cache()
+  return {'ok':True} if removed else {'ok':False,'error':'not found'}
+
+KEYMAP={'esc':'Escape','tab':'Tab','up':'Up','down':'Down','enter':'Enter','backspace':'BSpace'}
+def send_key(key):
+  mapped=KEYMAP.get((key or '').lower())
+  if not mapped:
+    return {'ok':False,'error':'unknown key'}
+  try:
+    r=subprocess.run(['tmux','send-keys','-t','moviebox',mapped], capture_output=True, timeout=5)
+  except Exception as e:
+    return {'ok':False,'error':str(e)}
+  if r.returncode!=0:
+    return {'ok':False,'error':r.stderr.decode('utf-8','ignore')}
+  return {'ok':True}
+def meta_for_file(fn, hint=None, force=False):
+  if fn in CACHE:
+    e0=CACHE[fn]
+    if e0.get("poster") or not force:
+      return e0
+  titles=[]
+  if hint:
+    t0,y0=clean_title(hint)
+    if t0 and t0 not in titles: titles.append(t0)
+  title,year=clean_title(fn)
+  if title and title not in titles: titles.append(title)
+  best=None
+  for t in titles:
+    cands=search_all(t) if t else []
+    best=best_match(cands, t)
+    if best: break
+    try:
+      w=wiki_poster(t, year)
+    except Exception:
+      w=None
+    if w: best={'title':t,'year':year,'rating':None,'poster':w,'backdrop':w,'overview':'','genres':[],'kind':'Movie','source':'Wikipedia'}; break
+  if best is None:
+    best={'title':titles[0] if titles else (title or fn),'year':year,'rating':None,'poster':None,'backdrop':None,'overview':'','genres':[],'kind':'','source':''}
+  else:
+    best=dict(best)
+  if year and not best.get("year"): best["year"]=year
+  best['file']=fn; best['in_library']=True
+  CACHE[fn]=best; save_cache()
+  return best
+def top_movies(limit=25):
+  d=fetch('https://itunes.apple.com/us/rss/topmovies/limit=%d/json'%limit); out=[]
+  for e in d.get('feed',{}).get('entry',[]):
+    imgs=e.get('im:image',[])
+    pic=imgs[-1]['label'] if imgs else None
+    cat=e.get('category',{}) or {}
+    g=[cat.get('label')] if cat.get('label') else []
+    out.append({'title':e.get('im:name',{}).get('label'),'year':(e.get('im:releaseDate',{}).get('label','') or '')[:4] or None,'rating':None,'poster':pic,'backdrop':pic,'overview':(e.get('summary') or {}).get('label',''),'genres':g,'kind':'Movie','source':'iTunes'})
+  return [x for x in out if x['title'] and x['poster']]
+KD_TITLES=['Squid Game','All of Us Are Dead','Business Proposal','Hometown Cha-Cha-Cha','Crash Landing on You','Vincenzo','My Demon','Queen of Tears','The Glory','Extraordinary Attorney Woo','Itaewon Class','Twenty-Five Twenty-One','Alchemy of Souls','Moving']
+HORROR_TITLES=['Insidious','The Conjuring','A Quiet Place','Hereditary','The Nun','It','Annabelle','Insidious: The Red Door','M3GAN','Smile','The Exorcist: Believer']
+def _norm_key(s): return re.sub(r'[^a-z0-9]','',(s or '').lower())
+def best_match(results,title):
+  want=_norm_key(title); scored=[]
+  for x in results:
+    k=_norm_key(x.get('title'))
+    if not k: continue
+    if k==want: return x
+    if want and want in k: scored.append(x)
+  if scored: return scored[0]
+  return None
+def resolve_tv(titles):
+  out=[]
+  for t in titles:
+    try: res=norm_tv(fetch('https://api.tvmaze.com/search/shows?q='+urllib.parse.quote(t)))
+    except Exception: res=[]
+    m=best_match(res,t)
+    if m: out.append(m)
+  return out
+def resolve_itunes(titles):
+  out=[]
+  for t in titles:
+    try: res=norm_itunes(fetch('https://itunes.apple.com/search?media=movie&limit=6&term='+urllib.parse.quote(t)))
+    except Exception: res=[]
+    m=best_match(res,t)
+    if m: out.append(m)
+  return out
+def row_cached(key,ttl,builder):
+  c=CACHE.get(key)
+  if c and time.time()-c.get('t',0)<ttl: return c['rows']
+  rows=builder()
+  if rows: CACHE[key]={'t':time.time(),'rows':rows}; save_cache()
+  return rows
+def row_trending():
+  tv=[]
+  try:
+    shows=fetch('https://api.tvmaze.com/shows?page=0')
+    shows=sorted(shows,key=lambda s:-(((s.get('rating') or {}).get('average')) or 0))
+    tv=norm_tv(shows[:10])
+  except Exception: tv=[]
+  mv=[]
+  try: mv=top_movies(6)
+  except Exception: mv=[]
+  out=[]
+  for i in range(max(len(tv),len(mv))):
+    if i<len(tv): out.append(tv[i])
+    if i<len(mv): out.append(mv[i])
+  return out
+def row_latest():
+  tv=[]
+  try:
+    today=time.strftime('%Y-%m-%d')
+    eps=fetch('https://api.tvmaze.com/schedule?date='+today)
+    seen={}
+    for ep in eps or []:
+      sh=ep.get('show') or {}
+      if sh.get('id'): seen[sh['id']]=sh
+    lst=[s for s in seen.values() if s.get('premiered')]
+    lst=sorted(lst,key=lambda s:s.get('premiered',''),reverse=True)
+    tv=norm_tv(lst[:10])
+  except Exception: tv=[]
+  if not tv:
+    try:
+      shows=fetch('https://api.tvmaze.com/shows?page=0')
+      shows=[s for s in shows if s.get('premiered')]
+      shows=sorted(shows,key=lambda s:s.get('premiered',''),reverse=True)
+      tv=norm_tv(shows[:10])
+    except Exception: tv=[]
+  an=[]
+  try: an=norm_jikan(fetch('https://api.jikan.moe/v4/seasons/now?limit=8'))
+  except Exception: an=[]
+  return tv+an
+def row_kdrama(): return resolve_tv(KD_TITLES)
+def row_anime():
+ try:
+  r=norm_jikan(fetch('https://api.jikan.moe/v4/top/anime?limit=16'))
+  if r: return r
+ except Exception: pass
+ try: return fetch_anilist()
+ except Exception: return []
+def row_movies():
+  try: return top_movies(25)
+  except Exception: return []
+def row_horror(): return resolve_itunes(HORROR_TITLES) or row_horror_static()
+ROW_ORDER=['My Library','Trending','Latest','Korean Dramas','Anime','Movies','Horror Films']
+def discover():
+  rows={}
+  rows['My Library']=[meta_for_file(f) for f in media_files()]
+  rows['Trending']=row_cached('__trending',86400,row_trending)
+  rows['Latest']=row_cached('__latest',86400,row_latest)
+  rows['Korean Dramas']=row_cached('__kdrama',86400,row_kdrama)
+  rows['Anime']=row_cached('__anime',86400,row_anime)
+  rows['Movies']=row_cached('__movies',86400,row_movies)
+  rows['Horror Films']=row_cached('__horror',86400,row_horror)
+  old=_load_disc()
+  for k in ROW_ORDER:
+   if k!='My Library' and not rows.get(k) and old.get(k): rows[k]=old[k]
+  _save_disc(rows)
+  return rows
+def catalog_items():
+  rows=discover(); items=[]
+  for k in ROW_ORDER: items+=rows.get(k,[])
+  return items
+DISCF=ROOT+'/discover_cache.json'
+def _load_disc():
+ try: return json.load(open(DISCF))
+ except Exception: return {}
+def _save_disc(rows):
+ try: json.dump(rows,open(DISCF,'w'))
+ except Exception: pass
+def fetch_anilist():
+ q='query{Page(perPage:16){media(sort:TRENDING_DESC,type:ANIME){title{romaji english}'
+ q+='coverImage{large}averageScore seasonYear description genres}}}'
+ b=json.dumps({'query':q}).encode()
+ hd={'User-Agent':'Mozilla/5.0','Content-Type':'application/json'}
+ r=urllib.request.Request('https://graphql.anilist.co',data=b,headers=hd)
+ with urllib.request.urlopen(r,timeout=20) as h: d=json.loads(h.read().decode('utf-8','ignore'))
+ out=[]
+ for m in d.get('data',{}).get('Page',{}).get('media',[]) or []:
+  ti=m.get('title') or {}
+  out.append({'title':ti.get('english') or ti.get('romaji'),'year':m.get('seasonYear'),
+  'rating':(m.get('averageScore') or 0)/10 or None,'poster':(m.get('coverImage') or {}).get('large'),
+  'overview':strip_html(m.get('description')),'kind':'Anime','source':'AniList','genres':m.get('genres') or []})
+ return [x for x in out if x['title'] and x['poster']]
+def wiki_poster(t,y):
+ k='__wiki_'+t
+ if k in CACHE: return CACHE[k]
+ for cand in [t,t+' (film)',t+' ('+str(y)+' film)']:
+  try:
+   d=fetch('https://en.wikipedia.org/api/rest_v1/page/summary/'+urllib.parse.quote(cand))
+   u=(d.get('thumbnail') or {}).get('source')
+   if u: CACHE[k]=u; save_cache(); return u
+  except Exception: pass
+ return None
+HORROR_YEARS={'Insidious':2010,'The Conjuring':2013,'A Quiet Place':2018,'Hereditary':2018,'The Nun':2018,'It':2017,'Annabelle':2014,
+'Insidious: The Red Door':2023,'M3GAN':2022,'Smile':2022,'The Exorcist: Believer':2023}
+def row_horror_static():
+ out=[]
+ for t in HORROR_TITLES:
+  u=wiki_poster(t,HORROR_YEARS[t])
+  if u: out.append({'title':t,'year':HORROR_YEARS[t],'rating':None,'poster':u,'overview':'','kind':'Movie','source':'Wikipedia'})
+ return out
+class H(http.server.BaseHTTPRequestHandler):
+  def log_message(self,f,*a): open("/home/codespace/moviebox-watch/server.log","a").write(f%a+chr(10))
+  def _json(self,obj):
+    body=json.dumps(obj).encode(); self.send_response(200); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body)
+  def _send_file(self,path):
+    size=os.path.getsize(path); rng=self.headers.get('Range'); start,end=0,size-1; status=200
+    if rng:
+      try:
+        r=rng.split('=')[1].split('-'); start=int(r[0]) if r[0] else 0; end=int(r[1]) if len(r)>1 and r[1] else size-1; status=206
+      except Exception: pass
+    end=min(end,size-1); length=end-start+1
+    self.send_response(status); self.send_header('Content-Type',mimetypes.guess_type(path)[0] or 'application/octet-stream')
+    self.send_header('Accept-Ranges','bytes'); self.send_header('Content-Length',str(length))
+    if status==206: self.send_header('Content-Range','bytes %d-%d/%d'%(start,end,size))
+    self.end_headers()
+    with open(path,'rb') as f:
+      f.seek(start); left=length
+      while left>0:
+        chunk=f.read(min(262144,left))
+        if not chunk: break
+        self.wfile.write(chunk); left-=len(chunk)
+  def do_GET(self):
+    u=urllib.parse.urlparse(self.path); q=urllib.parse.parse_qs(u.query)
+    if u.path=='/api/list': self._json(media_files()); return
+    if u.path=='/api/downloads': self._json(downloads_list()); return
+    if u.path=='/api/disk': self._json(disk_info()); return
+    if u.path=='/api/library': self._json([meta_for_file(f) for f in media_files()]); return
+    if u.path=='/api/discover': self._json(discover()); return
+    if u.path=='/api/links':
+      def rd(p):
+        try: return open(os.path.join(ROOT,p)).read().strip()
+        except Exception: return ''
+      self._json({'watch':rd('tunnel-url.txt'),'app':rd('app-url.txt')}); return
+    if u.path=='/api/search':
+      query=(q.get('q',[''])[0]).strip()
+      if not query: self._json([]); return
+      lib=[meta_for_file(f) for f in media_files() if query.lower() in clean_title(f)[0].lower() or query.lower() in f.lower()]
+      seen={ (x['title'] or '').lower() for x in lib }
+      out=list(lib)
+      for x in catalog_items():
+        t=(x.get('title') or '').lower()
+        if query.lower() in t and t not in seen: out.append(x); seen.add(t)
+      for x in search_all(query):
+        if (x['title'] or '').lower() not in seen: out.append(x); seen.add((x['title'] or '').lower())
+      self._json(out); return
+    if u.path=='/api/request':
+      title=(q.get('title',[''])[0]).strip()
+      if title:
+        with open(os.path.join(ROOT,'requests.txt'),'a') as f: f.write(title+'\n')
+      self._json({'ok':True}); return
+    if u.path=='/proxy':
+      url=q.get('url',[''])[0]
+      if not url: self.send_error(400); return
+      req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0','Referer':url})
+      try:
+        with urllib.request.urlopen(req) as r:
+          self.send_response(200); self.send_header('Content-Type',r.headers.get('Content-Type','application/octet-stream')); self.end_headers()
+          while True:
+            c=r.read(262144)
+            if not c: break
+            self.wfile.write(c)
+      except Exception as e: self.send_error(502,str(e))
+      return
+    if u.path.startswith('/media/'):
+      name=urllib.parse.unquote(u.path[7:]); path=os.path.join(MEDIA,name)
+      if os.path.isfile(path): self._send_file(path); return
+      self.send_error(404); return
+    if u.path=='/combo': self._send_file(os.path.join(ROOT,'player','combo.html')); return
+    self._send_file(os.path.join(ROOT,'player','terminal.html'))
+  def do_POST(self):
+    u=urllib.parse.urlparse(self.path)
+    if u.path=='/api/key':
+      try:
+        n=int(self.headers.get('Content-Length') or 0)
+        body=json.loads(self.rfile.read(n).decode('utf-8') or '{}')
+      except Exception:
+        body={}
+      self._json(send_key(body.get('key')))
+      return
+    if u.path=='/api/delete':
+      try:
+        n=int(self.headers.get('Content-Length') or 0)
+        body=json.loads(self.rfile.read(n).decode('utf-8') or '{}')
+      except Exception:
+        body={}
+      self._json(delete_file(body.get('file')))
+      return
+    self.send_error(404)
+http.server.ThreadingHTTPServer(('0.0.0.0',8000),H).serve_forever()

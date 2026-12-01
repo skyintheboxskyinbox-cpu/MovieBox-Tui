@@ -1,0 +1,84 @@
+<script>
+(function(){
+var POLL_MS=3000;
+var state={state:"idle",title:null,season:null,count:null,targets:[],current:null,done:[],failed:[],skipped:[],message:"No batch has run yet."};
+var style=document.createElement("style");
+style.textContent=".batch-row{display:flex;gap:8px;align-items:center;padding:10px 12px;border-top:1px solid rgba(255,255,255,0.08);flex-wrap:wrap}.batch-row select{background:#1b1b22;color:#fff;border:1px solid #444;border-radius:6px;padding:5px 6px}.batch-row button{background:#d92d20;color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer;font-weight:600}.batch-row button.stop{background:#444}.batch-row .batch-status{font-size:13px;color:#bbb}";
+document.head.appendChild(style);
+function refreshState(){
+fetch("/api/batch/status").then(function(r){return r.json();}).then(function(s){state=s;syncRows();}).catch(function(e){});
+}
+function syncRows(){
+var cards=document.querySelectorAll(".series-card");
+for(var i=0;i<cards.length;i++){
+var card=cards[i];
+var titleEl=card.querySelector(".series-head .title");
+var progEl=card.querySelector(".series-prog");
+if(titleEl===null||progEl===null){continue;}
+var title=titleEl.textContent.trim();
+var season=parseInt(progEl.textContent.split("Season ")[1],10);
+var row=card.querySelector(".batch-row");
+if(row===null){row=buildRow(title,season);card.appendChild(row);}
+updateRow(row,title,season);
+}
+}
+function buildRow(title,season){
+var row=document.createElement("div");
+row.className="batch-row";
+var sel=document.createElement("select");
+var vals=["5","10","20","all"];
+var labels=["Next 5","Next 10","Next 20","All remaining"];
+for(var k=0;k<vals.length;k++){var o=document.createElement("option");o.value=vals[k];o.textContent=labels[k];sel.appendChild(o);}
+var btn=document.createElement("button");
+btn.type="button";
+btn.textContent="Download next N";
+btn.addEventListener("click",function(){
+if(row.dataset.mode==="running"){
+fetch("/api/batch/stop",{method:"POST"}).then(function(){refreshState();}).catch(function(e){});
+return;
+}
+var count=sel.value;
+var statusEl=row.querySelector(".batch-status");
+fetch("/api/batch/start",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({title:title,season:season,count:count})}).then(function(r){return r.json();}).then(function(s){
+if(s.ok===false){statusEl.textContent=s.error||"Could not start batch";return;}
+if(s.state){state=s.state;}
+syncRows();
+}).catch(function(e){});
+});
+var st=document.createElement("span");
+st.className="batch-status";
+row.appendChild(sel);
+row.appendChild(btn);
+row.appendChild(st);
+return row;
+}
+function updateRow(row,title,season){
+var btn=row.querySelector("button");
+var status=row.querySelector(".batch-status");
+var sel=row.querySelector("select");
+var running=state.state==="running"&&state.title===title&&state.season===season;
+if(running){
+row.dataset.mode="running";
+sel.style.display="none";
+btn.textContent="Stop";
+btn.className="stop";
+var done=state.done.length;
+var failed=state.failed.length;
+var total=state.targets.length;
+var cur=state.current===null?"":(" Ep "+state.current);
+status.textContent="Downloading"+cur+" - "+done+" of "+total+" done"+(failed>0?(" - "+failed+" failed"):"");
+return;
+}
+row.dataset.mode="idle";
+sel.style.display="";
+btn.textContent="Download next N";
+btn.className="";
+var msg="";
+if(state.title===title&&state.season===season&&state.message){msg=state.message;}
+status.textContent=msg;
+}
+refreshState();
+setInterval(refreshState,POLL_MS);
+setInterval(syncRows,POLL_MS);
+})();
+</script>

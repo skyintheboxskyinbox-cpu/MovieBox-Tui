@@ -1,0 +1,17 @@
+#!/bin/bash
+F="$1"
+D="$(dirname "$F")"; B="$(basename "$F")"; S="${B%.*}"
+case "$B" in *.full.mp4) exit 0;; esac
+case "$S" in *.f[0-9]) S="${S%.*}";; esac
+OUT="$D/$S.full.mp4"; PART="$D/$S.full.part.mp4"
+[ -z "$F" ] && exit 1
+[ -f "$F" ] || exit 0
+[ -f "$OUT" ] && exit 0
+ACODEC="$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$F")"
+[ -n "$ACODEC" ] && exit 0
+SIBF="$S.f3.m4a"; SIB=""; if [ -f "$D/$SIBF" ]; then SIB="$D/$SIBF"; else SIB="$(find "$HOME/Downloads/MovieBox-TUI" -maxdepth 4 -name "$SIBF" 2>/dev/null | head -n 1)"; fi
+[ -z "$SIB" ] && exit 0
+SCODEC="$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$SIB")"
+if [ "$SCODEC" = "aac" ]; then AOPT="-c copy"; else AOPT="-c:v copy -c:a aac -b:a 160k"; fi
+ffmpeg -hide_banner -y -i "$F" -i "$SIB" -map 0:v:0 -map 1:a:0 $AOPT -movflags +faststart "$PART" >> "$HOME/moviebox-watch/audio-repair.log" 2>&1
+if [ -s "$PART" ]; then mv "$PART" "$OUT"; echo "REPAIRED $B" >> "$HOME/moviebox-watch/audio-repair.log"; else rm -f "$PART"; fi

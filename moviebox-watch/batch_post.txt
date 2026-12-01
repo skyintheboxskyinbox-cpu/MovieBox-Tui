@@ -1,0 +1,39 @@
+    if u.path=="/api/batch/start":
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except Exception:
+            body = {}
+        try:
+            st = json.load(open(os.path.join(ROOT, "batch-state.json"), encoding="utf-8"))
+        except Exception:
+            st = {"state": "idle"}
+        if st.get("state") == "running":
+            self._json({"ok": False, "error": "a batch is already running"})
+            return
+        title = str(body.get("title") or "").strip()
+        season = int(body.get("season") or 1)
+        count = body.get("count") or 5
+        if not title:
+            self._json({"ok": False, "error": "title is required"})
+            return
+        newst = {"state": "running", "title": title, "season": season, "count": count, "targets": [], "current": None, "done": [], "failed": [], "skipped": [], "message": "Starting", "started_at": time.strftime("%Y-%m-%d %H:%M:%S"), "stop_requested": False}
+        tmp = os.path.join(ROOT, "batch-state.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(newst, fh)
+        os.replace(tmp, os.path.join(ROOT, "batch-state.json"))
+        subprocess.Popen(["python3", os.path.join(ROOT, "batch.py"), "run", title, str(season), str(count)], cwd=ROOT, start_new_session=True, stdout=open(os.path.join(ROOT, "batch-run.log"), "ab"), stderr=subprocess.STDOUT)
+        self._json({"ok": True, "state": newst})
+        return
+    if u.path=="/api/batch/stop":
+        try:
+            st = json.load(open(os.path.join(ROOT, "batch-state.json"), encoding="utf-8"))
+        except Exception:
+            st = {"state": "idle"}
+        st["stop_requested"] = True
+        tmp = os.path.join(ROOT, "batch-state.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+        os.replace(tmp, os.path.join(ROOT, "batch-state.json"))
+        self._json({"ok": True, "state": st})
+        return

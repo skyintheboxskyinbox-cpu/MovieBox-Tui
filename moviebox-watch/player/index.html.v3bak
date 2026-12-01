@@ -1,0 +1,65 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name=viewport content="width=device-width,initial-scale=1"><title>MovieBox Watch</title>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+<style>
+*{box-sizing:border-box}body{background:#0b0b10;color:#eee;font-family:system-ui,sans-serif;margin:0}
+header{position:sticky;top:0;background:rgba(11,11,16,.95);padding:10px 14px;z-index:5;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.logo{font-size:20px;font-weight:700;white-space:nowrap}.logo span{color:#e50914}
+.searchbar{flex:1;display:flex;gap:8px;min-width:200px}
+.searchbar input{flex:1;padding:11px;border-radius:9px;border:0;font-size:15px}
+.searchbar button,.btn{padding:11px 16px;border:0;border-radius:9px;background:#e50914;color:#fff;font-size:15px;cursor:pointer}
+.btn.ghost{background:#26262f}
+#hero{position:relative;min-height:340px;display:flex;align-items:flex-end;overflow:hidden;background:#181822}
+#hero .bg{position:absolute;inset:0;background-size:cover;background-position:center;filter:brightness(.55)}
+#hero .fg{position:relative;padding:26px 16px;max-width:640px}
+#hero h1{margin:0 0 6px;font-size:30px;line-height:1.15}
+#hero .meta{color:#fa0;font-size:14px;margin:4px 0}
+#hero .ov{color:#ddd;font-size:14px;line-height:1.5;max-height:88px;overflow:hidden}
+h2{margin:18px 14px 8px;font-size:17px}
+.row{display:flex;gap:10px;overflow-x:auto;padding:4px 14px 10px;scrollbar-width:none}
+.row::-webkit-scrollbar{display:none}
+.card{min-width:118px;width:118px;background:#15151d;border-radius:10px;overflow:hidden;cursor:pointer;flex-shrink:0}
+.card img{width:118px;height:160px;object-fit:cover;display:block;background:#222}
+.card .t{font-size:12.5px;padding:7px 8px 2px;line-height:1.25;height:34px;overflow:hidden}
+.card .m{font-size:11.5px;color:#fa0;padding:0 8px 8px}
+.card .p{font-size:11px;color:#7ee787;padding:0 8px 6px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:10px;padding:6px 14px}
+.grid .card{width:auto;min-width:0}.grid .card img{width:100%}
+#detail,#player{display:none;padding:14px}
+#detail img.poster{width:150px;border-radius:10px;float:left;margin:0 12px 8px 0}
+#detail .meta{color:#fa0;font-size:14px;margin:4px 0}
+#detail .ov{color:#ccc;font-size:14px;line-height:1.5;clear:both;padding-top:8px}
+video{width:100%;max-height:72vh;background:#000;border-radius:10px}
+.note{color:#999;font-size:13px;line-height:1.5}
+.notlib{background:#2a1215;border:1px solid #e50914;border-radius:10px;padding:12px 14px;margin-top:12px;color:#ffb9bd;font-size:14px;line-height:1.5}
+.clear{clear:both}
+</style></head><body>
+<header><div class="logo">🎬 MovieBox</div><button class="btn ghost" id="appbtn" style="white-space:nowrap">📱 App kholo</button><button class="btn" onclick="location.href='/combo'" style="white-space:nowrap">📱 App + Player</button><div class="searchbar"><input id=q placeholder="Search films, dramas, anime..."><button onclick=doSearch()>Search</button></div></header>
+<section id=hero><div class="bg"></div><div class="fg"><h1 id=htitle>Loading...</h1><div class="meta" id=hmeta></div><div class="ov" id=hov></div><div style="margin-top:12px"><button class="btn" id=hplay>▶ Play</button></div></div></section>
+<div id=home></div>
+<div id=results></div>
+<div id=detail></div>
+<div id=player><button class="btn ghost" onclick=back()>← Back</button><h2 id=ptitle></h2><video id=v controls playsinline></video><div class="meta" id=pmeta style="color:#fa0;margin-top:8px"></div><p class="note" id=pnote></p><div class="notlib" id=pnotlib style="display:none"></div></div>
+<script>
+var v=document.getElementById('v'),hls=null,DATA={},LIB={},ROWS={},HERO=[],HI=0;
+function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+function stars(r){return r?('★ '+r):''}
+function nkey(s){return (s||'').toLowerCase().replace(/[^a-z0-9]/g,'')}
+function libFor(x){return LIB[nkey(x.title)]||null}
+function card(x,i,store){DATA[store+i]=x;var lib=(x.in_library||libFor(x))?'<div class="p">▶ Play</div>':'';return '<div class="card" onclick="openDetail(\''+store+'\','+i+')">'+(x.poster?'<img loading="lazy" src="'+x.poster+'">':'<img>')+'<div class="t">'+esc(x.title)+'</div><div class="m">'+stars(x.rating)+' '+(x.year||'')+'</div>'+lib+'</div>'}
+var ORDER=['My Library','Trending','Latest','Korean Dramas','Anime','Movies','Horror Films'];
+function renderRows(rows){ROWS=rows;var lib=rows['My Library']||[];lib.forEach(function(x){if(x.title)LIB[nkey(x.title)]=x});var htm='';ORDER.forEach(function(k){var arr=rows[k]||[];if(!arr.length)return;htm+='<h2>'+k+'</h2><div class="row">'+arr.map(function(x,i){return card(x,i,'r'+ORDER.indexOf(k))}).join('')+'</div>'});document.getElementById('home').innerHTML=htm;HERO=(rows['Trending']||[]).filter(function(x){return x.poster&&x.overview}).slice(0,6);HI=0;showHero()}
+function showHero(){if(!HERO.length)return;var x=HERO[HI%HERO.length];document.querySelector('#hero .bg').style.backgroundImage="url('"+(x.backdrop||x.poster)+"')";document.getElementById('htitle').textContent=x.title||'';document.getElementById('hmeta').textContent=stars(x.rating)+' '+(x.year||'')+' • '+(x.kind||'');document.getElementById('hov').textContent=x.overview||'';document.getElementById('hplay').onclick=function(){heroPlay(x)}}
+function heroPlay(x){var lib=x.in_library?x:libFor(x);if(lib){playFile(lib.file)}else{playNotInLibrary(x)}}
+function show(id){['home','results','detail','player'].forEach(function(s){document.getElementById(s).style.display=(s===id?'block':'none')});document.getElementById('hero').style.display=(id==='home'?'flex':'none');window.scrollTo(0,0)}
+function openDetail(store,i){var x=DATA[store+i];if(!x)return;var lib=x.in_library?x:libFor(x);var d=document.getElementById('detail');var play='';if(lib){play='<button class="btn" onclick="playFile(\''+encodeURIComponent(lib.file)+'\')">▶ Play</button>'}else{play='<div class="notlib">Ye abhi library me nahi hai — App me moviebox-tui se download karo; download hote hi ye yaha Play ho jayega.</div>'}var genres=(x.genres&&x.genres.length)?'<div style="color:#aaa;font-size:13px;margin:6px 0">'+esc(x.genres.join(' • '))+'</div>':'';d.innerHTML='<button class="btn ghost" onclick=back()>← Back</button><div style="margin-top:12px">'+(x.poster?'<img class="poster" src="'+x.poster+'">':'')+'<div style="font-size:20px;font-weight:700">'+esc(x.title)+'</div><div class="meta">'+stars(x.rating)+' '+(x.year||'')+' • '+esc(x.kind||'')+'</div>'+genres+play+'<div class="ov">'+esc(x.overview||'No description.')+'</div><div class="clear"></div></div>';show('detail')}
+function playSrc(src,title,meta){show('player');if(hls){hls.destroy();hls=null}setTimeout(function(){if(src.indexOf('.m3u8')>=0){if(Hls.isSupported()){hls=new Hls();hls.loadSource(src);hls.attachMedia(v)}else{v.src=src}}else{v.src=src}document.getElementById('ptitle').textContent=title||'';document.getElementById('pmeta').textContent=meta||'';document.getElementById('pnote').textContent='';document.getElementById('pnote').style.display='none';document.getElementById('pnotlib').style.display='none';document.getElementById('pnotlib').style.display='none';v.style.display='block';v.play()},60)}
+function playNotInLibrary(x){v.pause();document.getElementById('ptitle').textContent=x.title||'';document.getElementById('pmeta').textContent=stars(x.rating)+' '+(x.year||'')+' • '+(x.kind||'');document.getElementById('pnote').textContent='';var n=document.getElementById('pnotlib');n.style.display='block';n.innerHTML='Ye abhi library me nahi hai, isliye yaha abhi nahi chalega. App kholo, moviebox-tui me is film ko Download karo — download hote hi ye yaha Play ho jayega.<br><br><button class="btn" onclick="openApp()">📱 App kholo</button>';v.style.display='none';show('player')}
+function openApp(){fetch('/api/links').then(function(r){return r.json()}).then(function(L){if(L.app)window.open(L.app,'_blank')})}
+function playFile(f){var x=null;Object.keys(DATA).forEach(function(k){if(DATA[k].file===decodeURIComponent(f))x=DATA[k]});playSrc('/media/'+f,(x?x.title:decodeURIComponent(f)),x?(stars(x.rating)+' '+(x.year||'')):'')}
+function back(){v.pause();show('home')}
+function doSearch(){var q=document.getElementById('q').value.trim();if(!q)return;var r=document.getElementById('results');r.innerHTML='<h2>Searching...</h2>';show('results');fetch('/api/search?q='+encodeURIComponent(q)).then(function(x){return x.json()}).then(function(items){if(!items.length){r.innerHTML='<h2>Kuch nahi mila</h2>';return}r.innerHTML='<h2>Results: '+esc(q)+'</h2><div class="grid">'+items.map(function(x,i){return card(x,i,'s')}).join('')+'</div>'})}
+document.getElementById('q').addEventListener('keydown',function(e){if(e.key==='Enter')doSearch()});
+setInterval(function(){if(HERO.length){HI++;showHero()}},9000);
+fetch('/api/links').then(function(r){return r.json()}).then(function(L){if(L.app)document.getElementById('appbtn').onclick=function(){window.open(L.app,'_blank')}});
+fetch('/api/discover').then(function(x){return x.json()}).then(renderRows);
+</script></body></html>

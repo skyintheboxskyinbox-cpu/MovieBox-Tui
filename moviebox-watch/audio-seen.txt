@@ -1,0 +1,31 @@
+/home/codespace/Downloads/MovieBox-TUI/Movies/Street Fighter/Street Fighter.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Movies/How to Train Your Dragon/How to Train Your Dragon.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Movies/Backrooms/Backrooms.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Movies/Resident Evil/Resident Evil.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Hunter x Hunter_ Greed Island/Season 2/Hunter x Hunter_ Greed Island - S02E01.f1.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Chernobyl/Season 1/Chernobyl - S01E01.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E08.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E11.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E02.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E03.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E01.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E06.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E04.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E07.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E09.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E10.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E05.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E12.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E13.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E14.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E15.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E16.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E17.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E18.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E19.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E20.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E21.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E22.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E23.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E24.f3.m4a
+/home/codespace/Downloads/MovieBox-TUI/Series/Dragon Ball Super/Season 1/Dragon Ball Super - S01E25.f3.m4a

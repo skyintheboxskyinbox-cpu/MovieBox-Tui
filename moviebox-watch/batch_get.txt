@@ -1,0 +1,16 @@
+    if u.path=="/api/batch/status":
+        try:
+            with open(os.path.join(ROOT, "batch-state.json"), encoding="utf-8") as fh:
+                st = json.load(fh)
+        except Exception:
+            st = {"state": "idle", "title": None, "season": None, "count": None, "targets": [], "current": None, "done": [], "failed": [], "skipped": [], "message": "No batch has run yet."}
+        self._json(st)
+        return
+    if u.path=="/api/batch/log":
+        try:
+            with open(os.path.join(ROOT, "batch.log"), encoding="utf-8") as fh:
+                lines = fh.readlines()[-120:]
+        except Exception:
+            lines = []
+        self._json({"log": "".join(lines)})
+        return

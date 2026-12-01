@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+# Series batch driver for the MovieBox watch system.
+# Drives the MovieBox-TUI app in the tmux session named moviebox, one episode
+# at a time, and verifies every download from disk truth (files landing).
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+BASE = os.path.expanduser("~/moviebox-watch")
+DL = os.path.expanduser("~/Downloads/MovieBox-TUI")
+MEDIA = os.path.join(BASE, "media")
+CACHE = os.path.expanduser("~/.cache/moviebox-tui")
+STATE_FILE = os.path.join(BASE, "batch-state.json")
+LOG_FILE = os.path.join(BASE, "batch.log")
+TMUX_SESSION = "moviebox"
+MIN_FREE_GB = 2.0
+DEFAULT_EST_BYTES = 350 * 1024 * 1024
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S") + " " + str(msg)
+    print(line, flush=True)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(line + chr(10))
+    except Exception: 
+        pass
+
+
+def save_state(st):
+    st["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(st, fh)
+    os.replace(tmp, STATE_FILE)
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {"state": "idle"}
+
+
+def disk_free_gb():
+    usage = shutil.disk_usage(os.path.expanduser("~"))
+    return usage.free / float(1024 * 1024 * 1024)
+
+
+def parse_ep(name):
+    u = name.upper()
+    i = 0
+    while i < len(u):
+        if u[i] == "S":
+            j = i + 1
+            digits = ""
+            while j < len(u) and u[j].isdigit() and len(digits) < 2:
+                digits = digits + u[j]
+                j = j + 1
+            if digits and j < len(u) and u[j] == "E":
+                k = j + 1
+                epd = ""
+                while k < len(u) and u[k].isdigit() and len(epd) < 2:
+                    epd = epd + u[k]
+                    k = k + 1
+                if epd:
+                    return (int(digits), int(epd))
+        i = i + 1
+    return None
+
+
+def is_episode_file(name):
+    low = name.lower()
+    if ".part" in low:
+        return False
+    if ".f0." in low or ".f1." in low or ".f2." in low or ".f3." in low:
+        return False
+    if not (low.endswith(".mp4") or low.endswith(".mkv") or low.endswith(".webm") or low.endswith(".m4v")):
+        return False
+    if low.endswith(".m4a"):
+        return False
+    return parse_ep(name) is not None
+
+
+def series_dir(title):
+    base = os.path.join(DL, "Series")
+    try:
+        for entry in os.listdir(base):
+            if entry.lower() == title.lower():
+                return os.path.join(base, entry)
+    except Exception:
+        pass
+    try:
+        for entry in os.listdir(base):
+            if entry.lower().startswith(title.lower()[:12]):
+                return os.path.join(base, entry)
+    except Exception:
+        pass
+    return os.path.join(base, title)
+
+
+def known_episodes(title, season):
+    found = {} 
+    sdir = os.path.join(series_dir(title), "Season " + str(season))
+    for folder in [sdir, MEDIA]:
+        try:
+            for name in os.listdir(folder):
+                if not is_episode_file(name):
+                    continue
+                parsed = parse_ep(name)
+                if parsed and parsed[0] == season and title.lower() in name.lower():
+                    old = found.get(parsed[1], 0)
+                    found[parsed[1]] = max(old, os.path.getsize(os.path.join(folder, name)))
+        except Exception:
+            pass
+    return found
+
+
+def avg_episode_bytes(title, season):
+    known = known_episodes(title, season)
+    if not known:
+        return None
+    return int(sum(known.values()) / float(len(known)))
+
+
+def stream_url_from_cache(season, ep):
+    pattern = os.path.join(CACHE, "*", "streams", "*_" + str(season) + "_" + str(ep) + ".cache")
+    stop = " " + chr(34) + chr(39) + "<>"
+    files = sorted(glob.glob(pattern), key=lambda p: os.path.getmtime(p), reverse=True)
+    for path in files:
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read().decode("latin-1", errors="ignore")
+            start = data.find("https://")
+            while start >= 0:
+                end = start
+                while end < len(data) and data[end] not in stop:
+                    end = end + 1
+                url = data[start:end]
+                if ".mp4" in url:
+                    cut = url.find(".mp4") + 4
+                    return url[:cut]
+                start = data.find("https://", end)
+        except Exception:
+            continue
+    return None
+
+
+def keepalive_pulse():
+    try:
+        req = urllib.request.Request("http://localhost:8000/api/downloads")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            resp.read(64)
+        log("keepalive: curled /api/downloads")
+        return True
+    except Exception as exc:
+        log("keepalive failed: " + str(exc))
+        return False
+
+
+def tmux_run(args):
+    return subprocess.run(["tmux"] + args, capture_output=True, text=True, timeout=30)
+
+
+def send_keys(*keys):
+    return tmux_run(["send-keys", "-t", TMUX_SESSION] + list(keys))
+
+
+def send_text(text):
+    return tmux_run(["send-keys", "-t", TMUX_SESSION, "-l", text])
+
+
+def capture():
+    try:
+        result = tmux_run(["capture-pane", "-t", TMUX_SESSION, "-p"])
+        return result.stdout
+    except Exception:
+        return ""
+
+
+def wait_text(needle, timeout=20):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if needle in capture():
+            return True
+        time.sleep(2)
+    return False
+
+
+def ensure_session():
+    result = tmux_run(["ls"])
+    if result.returncode == 0 and TMUX_SESSION in result.stdout:
+        log("tmux session moviebox already running")
+        return True
+    log("starting tmux session moviebox")
+    tmux_run(["new-session", "-d", "-s", TMUX_SESSION, "bash", os.path.join(BASE, "run-moviebox.sh")])
+    time.sleep(4)
+    result = tmux_run(["ls"])
+    ok = result.returncode == 0 and TMUX_SESSION in result.stdout
+    log("tmux session started: " + str(ok))
+    return ok
+
+
+def go_home():
+    for attempt in range(4):
+        text = capture()
+        if "Search movies" in text and "Item 1 of" not in text:
+            return True
+        send_keys("Escape")
+        time.sleep(1.5)
+    return "Search movies" in capture()
+
+
+def set_provider_dramachi():
+    for attempt in range(6):
+        text = capture()
+        if "[Dramachi" in text:
+            log("search provider is Dramachi")
+            return True
+        send_keys("C-p")
+        time.sleep(1.5)
+    log("WARNING: could not confirm Dramachi search provider, continuing with current provider")
+    return False
+
+
+def clear_search_box():
+    send_keys(*(["BSpace"] * 60))
+    time.sleep(1)
+
+
+def search_title(title):
+    for attempt in range(2):
+        go_home()
+        set_provider_dramachi()
+        clear_search_box()
+        send_text(title)
+        time.sleep(2)
+        send_keys("Enter")
+        if wait_text("Item 1 of", 30):
+            text = capture()
+            if title[:12].lower() in text.lower():
+                for open_try in range(3):
+                    time.sleep(4)
+                    send_keys("Enter")
+                    if wait_text("Seasons (", 8):
+                        log("opened details for " + title)
+                        return True
+                    if "Item 1 of" not in capture():
+                        log("left results screen without opening details")
+                        break
+                log("details did not open for " + title)
+            else:
+                log("first search result does not look like " + title)
+        else:
+            log("search for " + title + " returned no results (attempt " + str(attempt + 1) + ")")
+    return False
+
+
+def goto_episodes():
+    for attempt in range(4):
+        send_keys("Tab")
+        time.sleep(2)
+        if "Download Episode" in capture():
+            return True
+    log("could not reach the Episodes pane")
+    return False
+
+
+def current_episode(capture_text, season):
+    # The app header breadcrumb shows the selected episode (S1, then E4, then Streams: 1).
+    # The tick mark on an episode line means it is already downloaded, not selected.
+    for line in capture_text.split(chr(10)):
+        if ("S" + str(season) in line) and (chr(8250) in line) and ("Streams" in line):
+            for part in line.split(chr(8250)):
+                text = part.strip()
+                if text.startswith("E") and text[1:].isdigit():
+                    return int(text[1:])
+    return None
+
+def stream_size_mb(capture_text):
+    for line in capture_text.splitlines():
+        if "MB" in line and ("360p" in line or "480p" in line or "720p" in line or "1080p" in line):
+            before = line.split("MB", 1)[0].replace(",", "")
+            token = ""
+            for ch in reversed(before):
+                if ch.isdigit() or ch == ".":
+                    token = ch + token
+                elif token:
+                    break
+            try:
+                return float(token)
+            except Exception:
+                continue
+    return None
+
+
+def select_episode(ep, season):
+    for attempt in range(3):
+        text = capture()
+        current = current_episode(text, season)
+        if current == ep:
+            return True
+        if current is None:
+            current = 1
+        if ep > current:
+            send_keys(*(["Down"] * (ep - current)))
+        else:
+            send_keys(*(["Up"] * (current - ep)))
+        time.sleep(3)
+    text = capture()
+    return current_episode(text, season) == ep
+
+
+def wait_streams(ep, timeout=25):
+    return wait_text("S01E" + ("%03d" % ep), timeout) or "Streams:" in capture()
+
+
+def handle_subtitle_popup():
+    text = capture()
+    low = text.lower()
+    if "subtitle" not in low:
+        return False
+    log("subtitle popup seen, choosing a subtitle option")
+    for want in ["English", "None"]:
+        for line in text.splitlines():
+            if want in line:
+                if line.strip().startswith(">") or line.strip().startswith("✓"):
+                    send_keys("Enter")
+                    time.sleep(1)
+                    return True
+                send_keys("Down")
+                time.sleep(1)
+                send_keys("Enter")
+                time.sleep(1)
+                return True
+    send_keys("Enter")
+    time.sleep(1)
+    return True
+
+
+def episode_file(title, season, ep):
+    sdir = os.path.join(series_dir(title), "Season " + str(season))
+    for folder in [sdir, MEDIA]:
+        try:
+            for name in os.listdir(folder):
+                if not is_episode_file(name):
+                    continue
+                parsed = parse_ep(name)
+                if parsed and parsed[0] == season and parsed[1] == ep and title.lower() in name.lower():
+                    return os.path.join(folder, name)
+        except Exception:
+            continue
+    return None
+
+
+def episode_part(title, season, ep):
+    sdir = os.path.join(series_dir(title), "Season " + str(season))
+    parts = []
+    for folder in [sdir, MEDIA]:
+        try:
+            for name in os.listdir(folder):
+                if ".part" in name.lower():
+                    parsed = parse_ep(name)
+                    if parsed and parsed[0] == season and parsed[1] == ep:
+                        parts.append(os.path.join(folder, name))
+        except Exception:
+            continue
+    return parts
+
+
+def wait_for_episode(title, season, ep, timeout=300, state=None):
+    deadline = time.time() + timeout
+    last_size = -1
+    last_change = time.time()
+    first_seen = None
+    while time.time() < deadline:
+        if state is not None and load_state().get("stop_requested"):
+            return ("stopped", "stop requested")
+        path = episode_file(title, season, ep)
+        parts = episode_part(title, season, ep)
+        if path and not parts:
+            size = os.path.getsize(path)
+            if first_seen is None:
+                first_seen = time.time()
+                log("Episode " + str(ep) + " file on disk: " + path + " " + str(size) + " bytes")
+            if size == last_size and time.time() - first_seen >= 10:
+                return ("done", path)
+            last_size = size
+        if parts:
+            try:
+                size = os.path.getsize(parts[0])
+            except Exception:
+                size = -1
+            if size != last_size and size >= 0:
+                last_size = size
+                last_change = time.time()
+            if time.time() - last_change > 150:
+                return ("stall", ".part size unchanged for 150s")
+        elif not path and time.time() - last_change > 120 and first_seen is None:
+            return ("no_file", "no .part and no file appeared")
+        time.sleep(10)
+    return ("timeout", "no finished file within timeout")
+
+
+def disk_guard_ok(title, season, est_bytes, label):
+    free = disk_free_gb()
+    est_gb = float(est_bytes) / float(1024 * 1024 * 1024)
+    projected = free - est_gb
+    ok = projected >= MIN_FREE_GB
+    log("DISK GUARD [" + label + "]: free=" + ("%.2f" % free) + " GB est=" + ("%.3f" % est_gb) + " GB projected=" + ("%.2f" % projected) + " GB threshold=" + ("%.2f" % MIN_FREE_GB) + " GB -> " + ("OK" if ok else "STOP"))
+    return ok
+
+
+def fallback_ytdlp(title, season, ep):
+    url = stream_url_from_cache(season, ep)
+    if not url:
+        log("FALLBACK unavailable for Episode " + str(ep) + ": no stream URL in cache")
+        return False
+    sdir = os.path.join(series_dir(title), "Season " + str(season))
+    os.makedirs(sdir, exist_ok=True)
+    out = os.path.join(sdir, title + " - S" + ("%02d" % season) + "E" + ("%02d" % ep) + ".mp4")
+    log("FALLBACK yt-dlp for Episode " + str(ep) + ": fetching the app stream URL to " + out)
+    try:
+        result = subprocess.run(["yt-dlp", "-o", out, "-f", "best", "--retries", "5", "--socket-timeout", "30", url], capture_output=True, text=True, timeout=900)
+        log("FALLBACK yt-dlp exit " + str(result.returncode) + ": " + result.stdout[-200:] + result.stderr[-200:])
+    except Exception as exc:
+        log("FALLBACK yt-dlp failed: " + str(exc))
+        return False
+    if os.path.exists(out) and os.path.getsize(out) > 1024 * 1024:
+        log("FALLBACK landed Episode " + str(ep) + " (" + str(os.path.getsize(out)) + " bytes)")
+        return True
+    return False
+
+
+def wait_for_media(title, season, ep, timeout=150):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        path = episode_file(title, season, ep)
+        if path and path.startswith(MEDIA):
+            log("Episode " + str(ep) + " is in media: " + path)
+            return True
+        time.sleep(5)
+    log("Episode " + str(ep) + " not seen in media after " + str(timeout) + "s (sync/pack may still be working)")
+    return False
+
+
+def stop_requested():
+    return load_state().get("stop_requested", False)
+
+
+def run_batch(title, season, count):
+    all_mode = str(count).lower() == "all"
+    want = 500 if all_mode else int(count)
+    known = known_episodes(title, season)
+    state = {"state": "running", "title": title, "season": season, "count": ("all" if all_mode else want), "targets": [], "current": None, "done": [], "failed": [], "skipped": sorted(list(known.keys())), "message": "Starting", "started_at": time.strftime("%Y-%m-%d %H:%M:%S"), "stop_requested": False}
+    save_state(state)
+    log("BATCH START " + title + " Season " + str(season) + " count=" + str(count) + " already have: " + str(sorted(list(known.keys()))))
+    targets = []
+    ep = 1
+    while len(targets) < want and ep <= 600:
+        if ep not in known:
+            targets.append(ep)
+        ep = ep + 1
+    if not all_mode:
+        state["targets"] = targets
+    save_state(state)
+    avg = avg_episode_bytes(title, season)
+    est0 = avg if avg else DEFAULT_EST_BYTES
+    if not disk_guard_ok(title, season, est0, "start"):
+        state["state"] = "idle"
+        state["message"] = "Disk guard stopped the batch before starting: not enough free space for the next episode."
+        save_state(state)
+        log("BATCH STOPPED by disk guard before starting")
+        return
+    if not ensure_session():
+        state["state"] = "idle"
+        state["message"] = "Could not start the MovieBox app tmux session."
+        save_state(state)
+        return
+    if not search_title(title):
+        state["state"] = "idle"
+        state["message"] = "Could not open the series in the app: search failed for " + title
+        save_state(state)
+        return
+    if not goto_episodes():
+        state["state"] = "idle"
+        state["message"] = "Could not reach the Episodes pane in the app."
+        save_state(state)
+        return
+    keepalive_pulse()
+    last_alive = time.time()
+    consecutive_failures = 0
+    work = list(targets)
+    index = 0
+    while True:
+        if all_mode:
+            if index >= len(work):
+                current_known = known_episodes(title, season)
+                nxt = 1
+                while nxt in current_known or nxt in state["done"]:
+                    nxt = nxt + 1
+                if nxt > 600:
+                    break
+                work.append(nxt)
+            ep = work[index]
+        else:
+            if index >= len(work):
+                break
+            ep = work[index]
+        index = index + 1
+        if stop_requested():
+            break
+        if ep in known_episodes(title, season):
+            if ep not in state["skipped"]:
+                state["skipped"].append(ep)
+            log("Episode " + str(ep) + " already on disk - skipped")
+            save_state(state)
+            continue
+        state["current"] = ep
+        save_state(state)
+        log("Episode " + str(ep) + ": selecting in the app")
+        if not select_episode(ep, season):
+            log("Episode " + str(ep) + ": could not select it in the app")
+            state["failed"].append(ep)
+            consecutive_failures = consecutive_failures + 1
+            save_state(state)
+            if all_mode and consecutive_failures >= 2:
+                break
+            continue
+        wait_streams(ep)
+        text = capture()
+        size_mb = stream_size_mb(text)
+        if size_mb:
+            est = int(size_mb * 1024 * 1024)
+            log("Episode " + str(ep) + ": app lists stream size " + str(size_mb) + " MB")
+        else:
+            est = avg if avg else DEFAULT_EST_BYTES
+            log("Episode " + str(ep) + ": no stream size visible, using estimate " + str(est) + " bytes")
+        if not disk_guard_ok(title, season, est, "episode " + str(ep)):
+            state["state"] = "idle"
+            state["message"] = "Disk guard stopped the batch before Episode " + str(ep) + ": would leave less than 2 GB free."
+            save_state(state)
+            log("BATCH STOPPED by disk guard before Episode " + str(ep))
+            return
+        done_ep = False
+        for attempt in [1, 2]:
+            if stop_requested():
+                break
+            log("Episode " + str(ep) + ": app download attempt " + str(attempt))
+            send_keys("d")
+            time.sleep(3)
+            handle_subtitle_popup()
+            status, detail = wait_for_episode(title, season, ep, timeout=300, state=state)
+            log("Episode " + str(ep) + ": app attempt " + str(attempt) + " -> " + status + " " + str(detail))
+            if status == "done":
+                done_ep = True
+                break
+            if status == "stopped":
+                break
+        if not done_ep and not stop_requested():
+            log("Episode " + str(ep) + ": app downloads failed twice, trying the logged yt-dlp fallback")
+            if fallback_ytdlp(title, season, ep):
+                status, detail = wait_for_episode(title, season, ep, timeout=60, state=state)
+                done_ep = status == "done"
+                if not done_ep and episode_file(title, season, ep):
+                    done_ep = True
+        if stop_requested():
+            break
+        if done_ep:
+            state["done"].append(ep)
+            consecutive_failures = 0
+            log("Episode " + str(ep) + ": DONE")
+            wait_for_media(title, season, ep)
+        else:
+            state["failed"].append(ep)
+            consecutive_failures = consecutive_failures + 1
+            log("Episode " + str(ep) + ": FAILED")
+        state["current"] = None
+        save_state(state)
+        if time.time() - last_alive > 280:
+            keepalive_pulse()
+            last_alive = time.time()
+        if all_mode and consecutive_failures >= 2:
+            log("two consecutive failures in all mode - assuming end of season")
+            break
+    keepalive_pulse()
+    state["state"] = "idle"
+    state["current"] = None
+    if stop_requested():
+        state["message"] = "Stopped by user after " + str(len(state["done"])) + " done, " + str(len(state["failed"])) + " failed."
+    elif state["failed"]:
+        state["message"] = "Finished with failures: " + str(len(state["done"])) + " done, " + str(len(state["failed"])) + " failed (" + str(state["failed"]) + ")."
+    else:
+        state["message"] = "Finished: " + str(len(state["done"])) + " episode(s) downloaded."
+    save_state(state)
+    log("BATCH END " + state["message"])
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: batch.py run <title> <season> <count|all> | batch.py stop")
+        return
+    if sys.argv[1] == "stop":
+        st = load_state()
+        st["stop_requested"] = True
+        save_state(st)
+        log("stop requested")
+        return
+    if sys.argv[1] == "run":
+        title = sys.argv[2]
+        season = int(sys.argv[3])
+        count = sys.argv[4] if len(sys.argv) > 4 else "5"
+        run_batch(title, season, count)
+        return
+    if sys.argv[1] == "known":
+        print(known_episodes(sys.argv[2], int(sys.argv[3])))
+        return
+
+
+if __name__ == "__main__":
+    main()
+
+
+# Corrected detection: the plain version returned the first Episode line in
+# the visible list, not the selected one. The selected line always carries
+# the check mark, so only that line counts here.
+
+def current_episode(capture_text, season):
+    # The app header breadcrumb shows the selected episode (S1, then E4, then Streams: 1).
+    # The tick mark on an episode line means it is already downloaded, not selected.
+    for line in capture_text.split(chr(10)):
+        if ("S" + str(season) in line) and (chr(8250) in line) and ("Streams" in line):
+            for part in line.split(chr(8250)):
+                text = part.strip()
+                if text.startswith("E") and text[1:].isdigit():
+                    return int(text[1:])
+    return None
+

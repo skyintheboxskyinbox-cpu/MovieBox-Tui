@@ -1,0 +1,34 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name=viewport content="width=device-width,initial-scale=1"><title>MovieBox — App + Player</title>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+<style>
+*{box-sizing:border-box}body{background:#0b0b10;color:#eee;font-family:system-ui,sans-serif;margin:0}
+header{position:sticky;top:0;background:rgba(11,11,16,.95);padding:10px 14px;z-index:5;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.logo{font-size:19px;font-weight:700;white-space:nowrap}.logo span{color:#e50914}
+.btn{padding:10px 14px;border:0;border-radius:9px;background:#e50914;color:#fff;font-size:15px;cursor:pointer;text-decoration:none}
+.btn.ghost{background:#26262f}
+a{color:#7ee787}
+#appwrap{height:55vh;background:#000;position:relative}
+#appframe{width:100%;height:100%;border:0;display:block;background:#0b0b10}
+#appfallback{display:none;position:absolute;inset:0;background:#181822;align-items:center;justify-content:center;flex-direction:column;gap:12px;text-align:center;padding:16px}
+#applink{font-size:13px;color:#999;padding:8px 14px}
+#playerwrap{padding:14px}
+video{width:100%;max-height:60vh;background:#000;border-radius:10px}
+.item{display:block;width:100%;text-align:left;margin:6px 0;background:#1a1a22;color:#eee;padding:10px;border:0;border-radius:8px;cursor:pointer}
+.item .new{background:#1f7a33;color:#fff;font-size:11px;border-radius:6px;padding:2px 7px;margin-left:8px}
+.note{color:#999;font-size:13px;line-height:1.5}
+</style></head><body>
+<header><div class="logo">🎬 MovieBox <span>— App + Player</span></div><a class="btn ghost" href="/">← Watch</a></header>
+<div id=appwrap><iframe id=appframe title="MovieBox app"></iframe><div id=appfallback><div style="font-size:18px">App yaha frame me nahi khula.</div><button class="btn" id=appopen>📱 App kholo</button><div class="note">Ye link naye tab me kholega.</div></div></div>
+<div id=applink>App link: <a id=applinkA href="#" target="_blank">loading…</a></div>
+<div id=playerwrap><h2 style="margin:0 0 8px">Player</h2><video id=v controls playsinline></video><a id=directplay class="note" href="#" target="_blank" style="display:none">Direct play (naya tab)</a><p class="note" id=pnote></p><p class="note">App me film download karo — wo khud yaha neeche aa jayegi, Play dabana.</p><h2 style="margin:14px 0 8px">Library</h2><div id=list></div></div>
+<script>
+var v=document.getElementById('v'),hls=null,prev=[],appUrl='';
+function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+function play(src){var dp=document.getElementById('directplay');if(src.indexOf('/media/')===0){dp.href=src;dp.style.display='block'}else{dp.style.display='none'}if(hls){hls.destroy();hls=null}if(src.indexOf('.m3u8')>=0){if(Hls.isSupported()){hls=new Hls();hls.loadSource(src);hls.attachMedia(v)}else{v.src=src}}else{v.src=src}v.play()}
+function renderList(files){var d=document.getElementById('list');d.innerHTML='';if(!files.length){d.innerHTML='<p class="note">Library khaali hai. App me film download karo.</p>'}files.forEach(function(f){var b=document.createElement('button');b.className='item';b.id='row-'+encodeURIComponent(f);var isNew=prev.length&&prev.indexOf(f)<0;b.innerHTML='▶ '+esc(f)+(isNew?'<span class="new">NAYA</span>':'');b.onclick=function(){play('/media/'+encodeURIComponent(f));document.getElementById('pnote').textContent='Playing: '+f};d.appendChild(b);if(isNew){setTimeout(function(){var el=document.getElementById('row-'+encodeURIComponent(f));if(el)el.scrollIntoView({block:'nearest'})},50)}});prev=files.slice()}
+function refreshList(){fetch('/api/list').then(function(r){return r.json()}).then(renderList).catch(function(){})}
+var appLoaded=false;
+function setApp(u){appUrl=u;var a=document.getElementById('applinkA');a.textContent=u;a.href=u;document.getElementById('appopen').onclick=function(){window.open(u,'_blank')};var fr=document.getElementById('appframe');fr.onload=function(){appLoaded=true};fr.src=u;setTimeout(function(){if(!appLoaded){document.getElementById('appfallback').style.display='flex'}},9000)}
+fetch('/api/links').then(function(r){return r.json()}).then(function(L){if(L.app){setApp(L.app)}else{document.getElementById('appfallback').style.display='flex';document.getElementById('applinkA').textContent='App link abhi nahi mila — start.sh dobara chalao'}});
+refreshList();setInterval(refreshList,5000);
+</script></body></html>

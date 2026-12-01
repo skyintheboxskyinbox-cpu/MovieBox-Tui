@@ -1,0 +1,10 @@
+                for open_try in range(3):
+                    time.sleep(4)
+                    send_keys("Enter")
+                    if wait_text("Seasons (", 8):
+                        log("opened details for " + title)
+                        return True
+                    if "Item 1 of" not in capture():
+                        log("left results screen without opening details")
+                        break
+            log("details did not open for " + title)
